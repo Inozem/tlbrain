@@ -35,6 +35,10 @@ from services.connectors.telegram.repository._common import (
     _source_data,
     _aware,
 )
+from services.connectors.telegram.source_order import (
+    TELEGRAM_RECEIVED_MESSAGE_ID_V1,
+    original_order_key,
+)
 
 @dataclass(slots=True)
 class _ForwardContext:
@@ -896,6 +900,7 @@ def _select_forward_draft(
         raise RuntimeError("dialog allocator points at an existing dialog")
     draft_data = _draft_data(TelegramDraft(
         draft_id, dialog_number, TelegramDraftState.COLLECTING, conversation_id, now,
+        order_version=TELEGRAM_RECEIVED_MESSAGE_ID_V1,
     ))
     context.update({"chat_id": chat_id, "thread_id": thread_id,
                     "active_draft_id": draft_id, "draft_status": "collecting",
@@ -917,6 +922,8 @@ def _build_forward_source(
     transcription_state: TelegramTranscriptionState,
     now: datetime,
     original_date: datetime | None,
+    order_version: str | None,
+    transport_timestamp: int | None,
 ) -> TelegramSourceMessage:
     """Build the durable normalized source-message record."""
     return TelegramSourceMessage(
@@ -935,6 +942,11 @@ def _build_forward_source(
         transcription_text=message.get("transcription_text"),
         transcription_ref=message.get("transcription_ref"),
         transcription_error=message.get("transcription_error"),
+        original_order_key=(original_order_key(message_id)
+                            if order_version == TELEGRAM_RECEIVED_MESSAGE_ID_V1 else None),
+        telegram_sent_at=(datetime.fromtimestamp(transport_timestamp, tz=timezone.utc)
+                          if (order_version == TELEGRAM_RECEIVED_MESSAGE_ID_V1
+                              and transport_timestamp is not None) else None),
     )
 
 
@@ -952,6 +964,7 @@ def _prepare_forward_persistence(
     intake_sequence: int,
     transcription_state: TelegramTranscriptionState,
     original_date: datetime | None,
+    transport_timestamp: int | None,
     now: datetime,
     notification_id: str,
     outbox_id: str,
@@ -962,6 +975,8 @@ def _prepare_forward_persistence(
         message, message_id=message_id, intake_sequence=intake_sequence,
         transcription_state=transcription_state, now=now,
         original_date=original_date,
+        order_version=draft.data.get("order_version"),
+        transport_timestamp=transport_timestamp,
     )
     return _ForwardPreparation(
         source, message_ref, receipt_work.notification_ref, receipt_work.notification,
@@ -1271,7 +1286,7 @@ class _TelegramIntakeMixin:
                 delivery_thread_id=loaded.data.get("thread_id"),
                 intake_sequence=intake_sequence,
                 transcription_state=transcription_state,
-                original_date=original_date, now=now,
+                original_date=original_date, transport_timestamp=transport_timestamp, now=now,
                 notification_id=notification_id, outbox_id=outbox_id,
                 receipt_work=receipt_work,
             )

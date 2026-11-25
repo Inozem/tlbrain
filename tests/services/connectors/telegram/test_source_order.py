@@ -1,8 +1,7 @@
 """Source ordering contracts for Telegram intake and document preparation.
 
 These tests intentionally use the public intake, repository read, and
-preprocessing boundaries. They do not import the planned ``source_order``
-module, so this test file remains collectable before that module is added.
+preprocessing boundaries.
 """
 
 from __future__ import annotations
@@ -210,6 +209,61 @@ def test_source_id_forward_time_original_date_and_server_receipt_are_separate(fi
         "intake must persist Telegram's forwarding time separately"
     )
     assert {_utc_timestamp(row["telegram_sent_at"]) for row in messages} == {forwarded_time}
+
+
+def test_new_draft_persists_versioned_original_order_metadata(firestore_fake):
+    repository, _ = _repository(firestore_fake)
+    accepted = _intake(repository).handle_update(_forward(301, 801))
+    draft = repository.get_draft(_value(accepted, "context_id"), _value(accepted, "draft_id"))
+    message = repository.list_messages(
+        _value(accepted, "context_id"), _value(accepted, "draft_id")
+    )[0]
+
+    assert draft["order_version"] == "telegram_received_message_id_v1"
+    assert message["original_order_key"] == 801
+    assert message["telegram_sent_at"] == NOW
+
+
+def test_missing_transport_date_omits_sent_time(
+    firestore_fake,
+):
+    repository, _ = _repository(firestore_fake)
+    update = _forward(302, 802)
+    update["message"]["date"] = "not-a-timestamp"
+
+    accepted = _intake(repository).handle_update(update)
+
+    message = repository.list_messages(
+        _value(accepted, "context_id"), _value(accepted, "draft_id")
+    )[0]
+    assert message["original_date"] == NOW - timedelta(days=1)
+    assert "telegram_sent_at" not in message
+
+
+def test_appending_to_unversioned_collecting_draft_adds_no_order_metadata(firestore_fake):
+    repository, client = _repository(firestore_fake)
+    intake = _intake(repository)
+    first = intake.handle_update(_forward(311, 811))
+    context_id = _value(first, "context_id")
+    draft_id = _value(first, "draft_id")
+    draft_ref = (client.collection("telegram_sessions").document(context_id)
+                 .collection("drafts").document(draft_id))
+    draft_ref.update({"order_version": firestore.DELETE_FIELD})
+    source_ref = draft_ref.collection("messages").document("811")
+    source_ref.update({
+        "original_order_key": firestore.DELETE_FIELD,
+        "telegram_sent_at": firestore.DELETE_FIELD,
+    })
+
+    second = intake.handle_update(_forward(312, 810))
+
+    assert _value(second, "draft_id") == draft_id
+    assert "order_version" not in repository.get_draft(context_id, draft_id)
+    rows = repository.list_messages(context_id, draft_id)
+    assert [row["message_id"] for row in rows] == [811, 810]
+    for row in rows:
+        assert "original_order_key" not in row
+        assert "telegram_sent_at" not in row
 
 
 def test_document_preparation_uses_the_canonical_mixed_source_order(firestore_fake):

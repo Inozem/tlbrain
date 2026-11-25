@@ -368,6 +368,8 @@ def _persisted_cleanup_binding_matches(
 
 def _draft_data(draft: TelegramDraft) -> dict[str, Any]:
     data = asdict(draft)
+    if data.get("order_version") is None:
+        data.pop("order_version", None)
     data["state"] = draft.state.value
     data["ordered_message_ids"] = list(draft.ordered_message_ids)
     data["completed_audio_ids"] = list(draft.completed_audio_ids)
@@ -388,6 +390,10 @@ def _draft_from(data: Mapping[str, Any]) -> dict[str, Any]:
 
 def _source_data(message: TelegramSourceMessage) -> dict[str, Any]:
     data = asdict(message)
+    if data.get("original_order_key") is None:
+        data.pop("original_order_key", None)
+    if data.get("telegram_sent_at") is None:
+        data.pop("telegram_sent_at", None)
     data["transcription_state"] = message.transcription_state.value
     return data
 

@@ -301,11 +301,18 @@ def test_forward_rejects_naive_or_malformed_timestamp_before_writing(firestore_f
     assert firestore_fake.documents == {}
 
 
-def test_forward_rejects_raw_or_unknown_message_fields(firestore_fake):
+@pytest.mark.parametrize("field,value", [
+    ("raw_update", {"text": "private"}),
+    ("original_order_key", 101),
+    ("telegram_sent_at", NOW),
+])
+def test_forward_rejects_client_supplied_or_unknown_message_fields(
+    firestore_fake, field, value,
+):
     repo = TelegramRepository(firestore_fake.client_class())
     with pytest.raises(ValueError, match="normalized"):
         repo.accept_forward(
-            1, chat_id=42, message={**_message(), "raw_update": {"text": "private"}}, now=NOW
+            1, chat_id=42, message={**_message(), field: value}, now=NOW
         )
     assert firestore_fake.documents == {}
 

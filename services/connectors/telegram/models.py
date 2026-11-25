@@ -464,6 +464,8 @@ class TelegramDraft:
     prepared_count: int = 0
     context_capacity: int | None = None
     preparation_digest: str | None = None
+    # Appended for positional-constructor compatibility with legacy callers.
+    order_version: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ordered_message_ids", tuple(self.ordered_message_ids))
@@ -491,6 +493,9 @@ class TelegramSourceMessage:
     transcription_text: str | None = None
     transcription_ref: str | None = None
     transcription_error: str | None = None
+    # These fields are omitted from persistence when absent on legacy records.
+    original_order_key: int | None = None
+    telegram_sent_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

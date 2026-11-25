@@ -85,6 +85,7 @@ def test_draft_schema_nullable_doc_and_immutable_ordered_ids():
         "active_save_operation_id", "immutable_save_intent_id", "doc_id",
         "completion_certificate_ref", "cleanup_state", "required_audio_count",
         "completed_audio_ids", "prepared_count", "context_capacity", "preparation_digest",
+        "order_version",
     )
     assert _field_names(TelegramDraft) == expected
     ids = [12, 9]
@@ -118,7 +119,7 @@ def test_source_message_schema_nullable_origin_and_audio_references_only():
         "source_message_id", "source_user_id", "reliable_author_key", "display_speaker",
         "text", "caption", "audio_file_id", "audio_file_unique_id", "audio_mime_type",
         "audio_file_size", "transcription_state", "transcription_text", "transcription_ref",
-        "transcription_error",
+        "transcription_error", "original_order_key", "telegram_sent_at",
     )
     assert _field_names(TelegramSourceMessage) == expected
     message = TelegramSourceMessage(
