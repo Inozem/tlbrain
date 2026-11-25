@@ -832,6 +832,29 @@ class _TelegramDraftMixin:
                 )
             if _integer(source.get("message_id"), "stored message_id", minimum=1) != message_id:
                 raise ValueError("source message association does not match")
+            if source.get("input_epoch") is not None:
+                # Versioned preview sources may only become complete through the
+                # exact source-fenced transcript/manifest/outbox publication.
+                from services.connectors.telegram.repository._audio_preview import (
+                    _accepted_audio_carrier,
+                    _existing_transcript_publication,
+                )
+
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                manifest = source.get("transcription_response_manifest")
+                carrier_id = _accepted_audio_carrier(source)
+                if (isinstance(manifest, Mapping) and carrier_id is not None
+                        and _existing_transcript_publication(
+                            self.client, source, context_id=context_id,
+                            draft_id=draft_id, source_id=message_id,
+                            input_epoch=source["input_epoch"], text=text,
+                            manifest_data=manifest, digest=digest,
+                            carrier_id=carrier_id, transaction=transaction,
+                        )):
+                    return
+                raise ValueError(
+                    "versioned audio transcript requires source-fenced publication"
+                )
             if source.get("transcription_state") == TelegramTranscriptionState.COMPLETED.value:
                 if source.get("transcription_text") != text:
                     raise ValueError("completed transcription cannot be replaced")

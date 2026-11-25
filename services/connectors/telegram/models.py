@@ -417,6 +417,14 @@ class TelegramAudioTextCheckpointState(StrEnum):
     INVALID = "invalid"
 
 
+class TelegramAudioTranscriptCommitResult(StrEnum):
+    """Whether a source transcript commit was newly published or replayed."""
+
+    NEW = "new"
+    EXISTING = "existing"
+    STALE = "stale"
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramAudioSourceLease:
     """Metadata-only authority returned by an exact-source processing claim."""

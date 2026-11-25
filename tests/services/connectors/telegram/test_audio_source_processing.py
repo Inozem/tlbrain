@@ -14,6 +14,7 @@ from services.connectors.telegram.models import (
     TelegramAudioProcessingState,
     TelegramAudioSourceLease,
     TelegramAudioTextCheckpointState,
+    TelegramAudioTranscriptCommitResult,
 )
 from services.connectors.telegram.repository import TelegramRepository
 
@@ -22,6 +23,9 @@ NOW = datetime(2026, 11, 25, tzinfo=timezone.utc)
 
 
 def _seed_audio_source(client, context_id: str, draft_id: str, source_id: int, *, epoch: int = 1):
+    client.collection("telegram_sessions").document(context_id).set({
+        "active_draft_id": draft_id,
+    })
     client.collection("telegram_sessions").document(context_id).collection("drafts").document(
         draft_id
     ).set({
@@ -36,6 +40,20 @@ def _seed_audio_source(client, context_id: str, draft_id: str, source_id: int, *
         "audio_input_state": "pending",
         "audio_processing": {"stage": "pending", "fence": 0},
     })
+
+
+def _reserved_transcript_attempt(repo, context_id: str, draft_id: str, source_id: int):
+    lease = repo.claim_audio_source_work(
+        context_id, draft_id, source_id, 1, owner="transcriber", now=NOW,
+    )
+    assert lease is not None
+    store = repo.audio_source_retry_store(lease)
+    stage = store.reserve_attempt(
+        operation_id=store.operation_id, stage_key="transcribe", owner=lease.owner,
+        fence=lease.fence, attempt_id="attempt-1", now=NOW,
+    )
+    assert stage is not None
+    return lease
 
 
 def _source(client, context_id: str, draft_id: str, source_id: int):
@@ -193,6 +211,180 @@ def test_claim_requires_current_collecting_membership_and_audio_carrier(firestor
     assert repo.claim_audio_source_work(
         "42_default", "draft-1", 101, 1, owner="worker-1", now=NOW,
     ) is None
+
+
+def test_source_transcript_publication_is_atomic_and_idempotent(firestore_fake):
+    from services.connectors.telegram.audio_preview import prepare_transcript_manifest
+
+    client = firestore_fake.client_class()
+    repo = TelegramRepository(client)
+    context_id, draft_id, source_id = "42_default", "draft-1", 101
+    _seed_audio_source(client, context_id, draft_id, source_id)
+    lease = _reserved_transcript_attempt(repo, context_id, draft_id, source_id)
+    text = "Verified source transcript: שלום"
+    manifest = prepare_transcript_manifest(
+        text, context_id=context_id, draft_id=draft_id, source_id=source_id,
+        input_epoch=1, accepted_audio_message_id=source_id,
+    )
+
+    result = repo.commit_audio_source_transcript(
+        lease, attempt_id="attempt-1", text=text, manifest=manifest, now=NOW,
+    )
+    assert result is TelegramAudioTranscriptCommitResult.NEW
+    source = _source(client, context_id, draft_id, source_id)
+    assert source["transcription_state"] == "completed"
+    assert source["transcription_text"] == text
+    assert source.get("transcription_ref") is None
+    assert source["transcription_digest"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert repo.read_audio_source_transcript(context_id, draft_id, source_id, 1) == text
+
+    store = repo.audio_source_retry_store(lease)
+    assert store.complete_attempt(
+        operation_id=store.operation_id, stage_key="transcribe", owner=lease.owner,
+        fence=lease.fence, attempt_id="attempt-1", result=None, now=NOW,
+    )
+    assert repo.commit_audio_source_transcript(
+        lease, attempt_id="attempt-1", text=text, manifest=manifest, now=NOW,
+    ) is TelegramAudioTranscriptCommitResult.EXISTING
+    delivery_id = source["transcription_delivery_outbox_id"]
+    metadata = client.collection("telegram_audio_preview_deliveries").document(
+        delivery_id,
+    ).get().to_dict()
+    task = client.collection("task_outbox").document(delivery_id).get().to_dict()
+    assert metadata == {
+        "outbox_id": delivery_id, "context_id": context_id, "draft_id": draft_id,
+        "source_id": source_id, "input_epoch": 1,
+        "transcript_sha256": manifest.transcript_sha256,
+        "accepted_audio_message_id": source_id,
+    }
+    assert task["target_kind"] == "telegram_dispatch"
+    assert task["generation"] == 1 and task["context_id"] == context_id
+    assert task.get("operation_id") is None and task.get("notification_id") is None
+
+
+def test_large_source_transcript_uses_verified_parts_and_keeps_list_row_shape(firestore_fake):
+    from services.connectors.telegram.audio_preview import prepare_transcript_manifest
+
+    client = firestore_fake.client_class()
+    repo = TelegramRepository(client)
+    context_id, draft_id, source_id = "42_default", "draft-1", 202
+    _seed_audio_source(client, context_id, draft_id, source_id)
+    lease = _reserved_transcript_attempt(repo, context_id, draft_id, source_id)
+    text = "Ж" * (256 * 1024 + 1)
+    manifest = prepare_transcript_manifest(
+        text, context_id=context_id, draft_id=draft_id, source_id=source_id,
+        input_epoch=1, accepted_audio_message_id=source_id,
+    )
+
+    assert repo.commit_audio_source_transcript(
+        lease, attempt_id="attempt-1", text=text, manifest=manifest, now=NOW,
+    ) is TelegramAudioTranscriptCommitResult.NEW
+    row = _source(client, context_id, draft_id, source_id)
+    assert row["transcription_text"] is None
+    assert row["transcription_ref"]
+    listed = repo.list_messages(context_id, draft_id)[0]
+    assert "transcription_text" in listed and listed["transcription_text"] is None
+    assert repo.read_audio_source_transcript(context_id, draft_id, source_id, 1) == text
+    # Legacy checkpoint callers retain exact-text idempotency for source parts.
+    repo.checkpoint_transcription(context_id, draft_id, source_id, text)
+
+
+def test_transcript_reader_accepts_legacy_inline_without_epoch_and_checks_new_digest(
+    firestore_fake,
+):
+    client = firestore_fake.client_class()
+    repo = TelegramRepository(client)
+    context_id, draft_id, source_id = "42_default", "draft-1", 404
+    _seed_audio_source(client, context_id, draft_id, source_id)
+    source_ref = (client.collection("telegram_sessions").document(context_id)
+                 .collection("drafts").document(draft_id)
+                 .collection("messages").document(str(source_id)))
+    source_ref.update({
+        "input_epoch": firestore.DELETE_FIELD,
+        "transcription_state": "completed",
+        "transcription_text": "Old completed inline text",
+    })
+    assert repo.read_audio_source_transcript(
+        context_id, draft_id, source_id, None,
+    ) == "Old completed inline text"
+    assert repo.read_audio_source_transcript(context_id, draft_id, source_id, 1) is None
+    source_ref.update({
+        "input_epoch": firestore.DELETE_FIELD,
+        "transcription_digest": firestore.DELETE_FIELD,
+        "transcription_byte_length": firestore.DELETE_FIELD,
+        "transcription_text": " ",
+    })
+    assert repo.read_audio_source_transcript(
+        context_id, draft_id, source_id, None,
+    ) == " "
+
+    source_ref.update({
+        "input_epoch": 1,
+        "transcription_text": "Versioned transcript",
+        "transcription_digest": firestore.DELETE_FIELD,
+        "transcription_byte_length": firestore.DELETE_FIELD,
+    })
+    assert repo.read_audio_source_transcript(context_id, draft_id, source_id, 1) is None
+    source_ref.update({
+        "transcription_digest": hashlib.sha256(b"Versioned transcript").hexdigest(),
+        "transcription_byte_length": len(b"Versioned transcript"),
+        "transcription_ref": "foreign-or-mixed-reference",
+    })
+    assert repo.read_audio_source_transcript(context_id, draft_id, source_id, 1) is None
+    source_ref.update({
+        "transcription_digest": "0" * 64,
+        "transcription_ref": firestore.DELETE_FIELD,
+    })
+    assert repo.read_audio_source_transcript(context_id, draft_id, source_id, 1) is None
+
+
+def test_legacy_checkpoint_cannot_bypass_versioned_source_publication(firestore_fake):
+    client = firestore_fake.client_class()
+    repo = TelegramRepository(client)
+    context_id, draft_id, source_id = "42_default", "draft-1", 405
+    _seed_audio_source(client, context_id, draft_id, source_id)
+
+    with pytest.raises(ValueError, match="source-fenced publication"):
+        repo.checkpoint_transcription(context_id, draft_id, source_id, "unfenced text")
+
+    source = _source(client, context_id, draft_id, source_id)
+    assert source["transcription_state"] == "pending"
+    assert source.get("transcription_text") is None
+    assert source.get("transcription_response_manifest") is None
+    assert source.get("transcription_delivery_outbox_id") is None
+
+
+def test_commit_acknowledgment_loss_replays_as_existing_without_new_publication(firestore_fake):
+    from google.api_core.exceptions import ServiceUnavailable
+    from services.connectors.telegram.audio_preview import prepare_transcript_manifest
+
+    client = firestore_fake.client_class()
+    repo = TelegramRepository(client)
+    context_id, draft_id, source_id = "42_default", "draft-1", 303
+    _seed_audio_source(client, context_id, draft_id, source_id)
+    lease = _reserved_transcript_attempt(repo, context_id, draft_id, source_id)
+    text = "Ж" * (256 * 1024 + 1)
+    manifest = prepare_transcript_manifest(
+        text, context_id=context_id, draft_id=draft_id, source_id=source_id,
+        input_epoch=1, accepted_audio_message_id=source_id,
+    )
+    source_path = (f"telegram_sessions/{context_id}/drafts/{draft_id}/messages/{source_id}")
+    firestore_fake.fail_next(
+        "commit", path=source_path, phase="after",
+        exception=ServiceUnavailable("synthetic lost commit acknowledgment"),
+    )
+
+    with pytest.raises(ServiceUnavailable):
+        repo.commit_audio_source_transcript(
+            lease, attempt_id="attempt-1", text=text, manifest=manifest, now=NOW,
+        )
+    assert repo.read_audio_source_transcript(context_id, draft_id, source_id, 1) == text
+    committed_documents = firestore_fake.documents
+    assert repo.commit_audio_source_transcript(
+        lease, attempt_id="attempt-1", text=text, manifest=manifest,
+        now=NOW + timedelta(seconds=100),
+    ) is TelegramAudioTranscriptCommitResult.EXISTING
+    assert firestore_fake.documents == committed_documents
 
 
 def test_retry_governor_uses_source_bound_three_failure_budget_and_safe_results(firestore_fake):

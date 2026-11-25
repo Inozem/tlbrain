@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
+import json
 from typing import Any, Mapping
 
 from google.cloud import firestore
 
+from core.integrations.firestore.input_parts import StagedSourceInput
 from core.integrations.firestore.outbox import (
+    OUTBOX_COLLECTION,
     OutboxTargetKind,
     prepare_outbox_record_in_transaction,
     write_prepared_outbox_record,
@@ -16,6 +20,7 @@ from core.integrations.firestore.outbox import (
 from core.operations.models import OperationError, OperationStageRecord, StageState
 from services.connectors.telegram.models import (
     TelegramAudioSourceLease,
+    TelegramAudioTranscriptCommitResult,
     TelegramAudioTextCheckpointState,
 )
 from services.connectors.telegram.repository._common import SESSIONS, _aware, _document_ref, _identifier, _integer
@@ -27,6 +32,22 @@ AUDIO_LEASE_SECONDS = 90
 AUDIO_RPC_DEADLINE_SECONDS = 180
 AUDIO_MAX_FAILURES = 3
 AUDIO_STAGE_COLLECTION = "audio_stages"
+PREVIEW_DELIVERIES = "telegram_audio_preview_deliveries"
+INLINE_TRANSCRIPT_MAX_BYTES = 256 * 1024
+
+
+@dataclass(frozen=True)
+class _TranscriptPublication:
+    lease: TelegramAudioSourceLease
+    attempt_id: str
+    text: str
+    encoded: bytes
+    digest: str
+    manifest_data: dict[str, Any]
+    carrier_id: int
+    delivery_id: str
+    delivery_ref: Any
+    metadata: dict[str, Any]
 
 
 def audio_source_operation_id(context_id: str, draft_id: str, source_id: int,
@@ -57,6 +78,88 @@ def _check_id(context_id: str, draft_id: str, source_id: int, epoch: int,
     bound = "\0".join((context_id, draft_id, str(source_id), str(epoch), str(fence),
                         expires_at.isoformat(), rpc_deadline_at.isoformat()))
     return "tgaudiocheck-" + hashlib.sha256(bound.encode("utf-8")).hexdigest()
+
+
+def _transcript_delivery_id(context_id: str, draft_id: str, source_id: int,
+                           epoch: int, digest: str, carrier_id: int) -> str:
+    canonical = json.dumps(
+        [context_id, draft_id, source_id, epoch, digest, carrier_id],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return "tgaudiodelivery-" + hashlib.sha256(canonical).hexdigest()
+
+
+def _accepted_audio_carrier(source: Mapping[str, Any]) -> int | None:
+    """Return the exact bot-chat message currently carrying this logical audio."""
+    value = source.get("latest_input_message_id")
+    if value is None:
+        value = source.get("accepted_audio_message_id")
+    if value is None:
+        value = source.get("message_id")
+    return value if type(value) is int and value > 0 else None
+
+
+def _existing_transcript_publication(
+    client: Any, source: Mapping[str, Any], *, context_id: str, draft_id: str,
+    source_id: int, input_epoch: int, text: str, manifest_data: Mapping[str, Any],
+    digest: str, carrier_id: int, transaction: Any = None,
+) -> bool:
+    """Recognize the exact prior commit without needing current work authority."""
+    if source.get("message_id") != source_id or source.get("input_epoch") != input_epoch:
+        return False
+    try:
+        if _read_source_transcript(
+            client, None, source, context_id=context_id, draft_id=draft_id,
+            source_id=source_id, input_epoch=input_epoch,
+        ) != text:
+            return False
+    except (LookupError, TypeError, UnicodeError, ValueError):
+        return False
+    if type(carrier_id) is not int or carrier_id < 1:
+        return False
+    from services.connectors.telegram.audio_preview import prepare_transcript_manifest
+
+    try:
+        expected_manifest = prepare_transcript_manifest(
+            text, context_id=context_id, draft_id=draft_id, source_id=source_id,
+            input_epoch=input_epoch, accepted_audio_message_id=carrier_id,
+            original_time_label=manifest_data.get("original_time_label"),
+        ).to_dict()
+    except (TypeError, ValueError):
+        return False
+    if dict(manifest_data) != expected_manifest:
+        return False
+    delivery_id = _transcript_delivery_id(
+        context_id, draft_id, source_id, input_epoch, digest, carrier_id,
+    )
+    expected_companion = {
+        "outbox_id": delivery_id, "context_id": context_id,
+        "draft_id": draft_id, "source_id": source_id,
+        "input_epoch": input_epoch, "transcript_sha256": digest,
+        "accepted_audio_message_id": carrier_id,
+    }
+    if (source.get("transcription_response_manifest") != dict(manifest_data)
+            or source.get("transcription_delivery_outbox_id") != delivery_id):
+        return False
+    companion_ref = client.collection(PREVIEW_DELIVERIES).document(delivery_id)
+    task_ref = client.collection(OUTBOX_COLLECTION).document(delivery_id)
+    companion = (companion_ref.get() if transaction is None
+                 else companion_ref.get(transaction=transaction))
+    task = task_ref.get() if transaction is None else task_ref.get(transaction=transaction)
+    if not companion.exists or not task.exists:
+        return False
+    companion_data = companion.to_dict() or {}
+    task_data = task.to_dict() or {}
+    return (
+        companion_data == expected_companion
+        and task_data.get("outbox_id") == delivery_id
+        and task_data.get("target_kind") == OutboxTargetKind.TELEGRAM_DISPATCH.value
+        and task_data.get("generation") == input_epoch
+        and task_data.get("context_id") == context_id
+        and isinstance(task_data.get("schedule_at"), datetime)
+        and task_data.get("operation_id") is None
+        and task_data.get("notification_id") is None
+    )
 
 
 def _prepare_lease_check(client: Any, transaction: Any, *, outbox_id: str,
@@ -97,42 +200,77 @@ def _text_checkpoint_state(client: Any, transaction: Any, source: Mapping[str, A
                           context_id: str, draft_id: str, source_id: int,
                           input_epoch: int) -> str:
     """Return absent, verified or invalid for the exact epoch's immutable text."""
-    if source.get("audio_input_state") == "transcribed" or source.get("transcription_state") == "completed":
-        committed = True
-    else:
-        committed = False
-    inline = source.get("transcription_text")
-    if inline is not None:
-        if not isinstance(inline, str) or not inline:
-            return "invalid"
-        encoded = inline.encode("utf-8")
-        digest = source.get("transcription_digest")
-        length = source.get("transcription_byte_length")
-        if digest != hashlib.sha256(encoded).hexdigest() or length != len(encoded):
-            return "invalid"
-        return "verified"
-    input_ref = source.get("transcription_ref")
-    if input_ref is None:
-        return "invalid" if committed else "absent"
-    if not isinstance(input_ref, str) or not input_ref:
+    if source.get("message_id") != source_id or source.get("input_epoch") != input_epoch:
         return "invalid"
     try:
+        _read_source_transcript(
+            client, transaction, source, context_id=context_id, draft_id=draft_id,
+            source_id=source_id, input_epoch=input_epoch, require_committed=False,
+        )
+        return "verified"
+    except LookupError:
+        committed = (source.get("audio_input_state") == "transcribed"
+                     or source.get("transcription_state") == "completed")
+        return "invalid" if committed else "absent"
+    except (TypeError, UnicodeError, ValueError):
+        return "invalid"
+
+
+def _read_source_transcript(
+    client: Any, transaction: Any, source: Mapping[str, Any], *,
+    context_id: str, draft_id: str, source_id: int, input_epoch: int | None,
+    require_committed: bool = True,
+) -> str:
+    """Resolve legacy/new inline or complete T005 parts and verify integrity."""
+    if source.get("message_id") != source_id:
+        raise ValueError("transcript source message ID does not match its record")
+    inline = source.get("transcription_text")
+    input_ref = source.get("transcription_ref")
+    committed = (source.get("audio_input_state") == "transcribed"
+                 or source.get("transcription_state") == "completed")
+    if require_committed and not committed:
+        raise LookupError("transcript publication is not complete")
+    if inline is None and input_ref is None:
+        raise LookupError("transcript has not been committed")
+    if inline is not None and input_ref is not None:
+        raise ValueError("transcript must have exactly one storage representation")
+    if input_epoch is None:
+        legacy_epochless = (committed and isinstance(inline, str) and input_ref is None
+                            and source.get("input_epoch") is None)
+        if not legacy_epochless:
+            raise ValueError("only a legacy completed inline transcript may omit its epoch")
+    elif type(input_epoch) is not int or input_epoch < 1 or source.get("input_epoch") != input_epoch:
+        raise ValueError("transcript source input epoch does not match")
+    if inline is not None:
+        if (not isinstance(inline, str)
+                or (not inline if input_epoch is None else not inline.strip())):
+            raise ValueError("transcript inline text is empty or malformed")
+        encoded = inline.encode("utf-8")
+    elif input_ref is not None:
+        if not isinstance(input_ref, str) or not input_ref:
+            raise ValueError("transcript parts reference is malformed")
         from core.integrations.firestore.input_parts import read_source_input_parts
 
         encoded = read_source_input_parts(
             client, input_ref, context_id=context_id, draft_id=draft_id,
             source_id=source_id, input_epoch=input_epoch, transaction=transaction,
         )
-        text = encoded.decode("utf-8")
-        if not text:
-            return "invalid"
-        digest = source.get("transcription_digest")
-        length = source.get("transcription_byte_length")
-        if (digest != hashlib.sha256(encoded).hexdigest() or length != len(encoded)):
-            return "invalid"
-        return "verified"
-    except Exception:
-        return "invalid"
+        inline = encoded.decode("utf-8")
+        if not inline.strip():
+            raise ValueError("transcript parts decode to empty text")
+    else:
+        raise LookupError("transcript has not been committed")
+
+    digest = source.get("transcription_digest")
+    length = source.get("transcription_byte_length")
+    # Historical completed checkpoints predate source refs and integrity fields.
+    legacy_inline = input_epoch is None and inline is not None and input_ref is None
+    if legacy_inline and digest is None and length is None:
+        return inline
+    if (digest != hashlib.sha256(encoded).hexdigest()
+            or type(length) is not int or length != len(encoded)):
+        raise ValueError("transcript integrity metadata does not match its bytes")
+    return inline
 
 
 def _lease_from(context_id: str, draft_id: str, source_id: int,
@@ -488,6 +626,315 @@ class TelegramAudioRetryStore:
 
 
 class _TelegramAudioPreviewMixin:
+    def read_audio_source_transcript(
+        self, context_id: str, draft_id: str, source_id: int, input_epoch: int | None,
+    ) -> str | None:
+        """Return verified text; ``None`` epoch is only for old inline checkpoints."""
+        context_id = _identifier(context_id, "context_id")
+        draft_id = _identifier(draft_id, "draft_id")
+        source_id = _integer(source_id, "source_id", minimum=1)
+        if input_epoch is not None:
+            input_epoch = _integer(input_epoch, "input_epoch", minimum=1)
+        _, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+        snapshot = source_ref.get()
+        if not snapshot.exists:
+            return None
+        source = snapshot.to_dict() or {}
+        if source.get("message_id") != source_id:
+            return None
+        try:
+            return _read_source_transcript(
+                self.client, None, source, context_id=context_id, draft_id=draft_id,
+                source_id=source_id, input_epoch=input_epoch,
+            )
+        except LookupError:
+            return None
+        except (TypeError, UnicodeError, ValueError):
+            return None
+
+    def commit_audio_source_transcript(
+        self, lease: TelegramAudioSourceLease, *, attempt_id: str, text: str,
+        manifest: Any, now: datetime,
+    ) -> TelegramAudioTranscriptCommitResult:
+        """Atomically publish an immutable source transcript and delivery intent.
+
+        Only a transaction that creates the committed checkpoint returns NEW.
+        Replays read and verify the existing checkpoint, including after lease loss.
+        """
+        if not isinstance(lease, TelegramAudioSourceLease):
+            raise ValueError("audio source lease is invalid")
+        attempt_id = _identifier(attempt_id, "attempt_id")
+        now = _aware(now, "now")
+        publication = self._validated_transcript_publication(
+            lease, attempt_id=attempt_id, text=text, manifest=manifest,
+        )
+        if self._has_transcript_replay(publication):
+            return TelegramAudioTranscriptCommitResult.EXISTING
+
+        staged = None
+        staged_file_id = None
+        if len(publication.encoded) > INLINE_TRANSCRIPT_MAX_BYTES:
+            staged_result = self._stage_transcript_parts(publication, now=now)
+            if staged_result is None:
+                return TelegramAudioTranscriptCommitResult.STALE
+            staged, staged_file_id = staged_result
+        return self._publish_transcript_transaction(
+            publication, staged=staged, staged_file_id=staged_file_id, now=now,
+        )
+
+    def _validated_transcript_publication(
+        self, lease: TelegramAudioSourceLease, *, attempt_id: str, text: str,
+        manifest: Any,
+    ) -> _TranscriptPublication:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("transcription text must contain non-whitespace text")
+
+        encoded = text.encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()
+        manifest_data = manifest.to_dict() if callable(getattr(manifest, "to_dict", None)) else None
+        if not isinstance(manifest_data, dict):
+            raise ValueError("transcript response manifest is invalid")
+        if (manifest_data.get("context_id") != lease.context_id
+                or manifest_data.get("draft_id") != lease.draft_id
+                or manifest_data.get("source_id") != lease.source_id
+                or manifest_data.get("input_epoch") != lease.input_epoch
+                or manifest_data.get("transcript_sha256") != digest
+                or manifest_data.get("transcript_byte_length") != len(encoded)):
+            raise ValueError("transcript response manifest does not match source text")
+
+        carrier_id = manifest_data.get("accepted_audio_message_id")
+        if type(carrier_id) is not int or carrier_id < 1:
+            raise ValueError("transcript response manifest has no accepted audio carrier")
+        from services.connectors.telegram.audio_preview import prepare_transcript_manifest
+
+        expected_manifest = prepare_transcript_manifest(
+            text, context_id=lease.context_id, draft_id=lease.draft_id,
+            source_id=lease.source_id, input_epoch=lease.input_epoch,
+            accepted_audio_message_id=carrier_id,
+            original_time_label=manifest_data.get("original_time_label"),
+        ).to_dict()
+        if manifest_data != expected_manifest:
+            raise ValueError("transcript response manifest is not canonical for its text")
+
+        delivery_id = _transcript_delivery_id(
+            lease.context_id, lease.draft_id, lease.source_id, lease.input_epoch,
+            digest, carrier_id,
+        )
+        return _TranscriptPublication(
+            lease=lease, attempt_id=attempt_id, text=text, encoded=encoded,
+            digest=digest, manifest_data=manifest_data, carrier_id=carrier_id,
+            delivery_id=delivery_id,
+            delivery_ref=self.client.collection(PREVIEW_DELIVERIES).document(delivery_id),
+            metadata={
+                "outbox_id": delivery_id, "context_id": lease.context_id,
+                "draft_id": lease.draft_id, "source_id": lease.source_id,
+                "input_epoch": lease.input_epoch, "transcript_sha256": digest,
+                "accepted_audio_message_id": carrier_id,
+            },
+        )
+
+    def _has_transcript_replay(self, publication: _TranscriptPublication) -> bool:
+        lease = publication.lease
+        _, source_ref = _source_refs(
+            self.client, lease.context_id, lease.draft_id, lease.source_id,
+        )
+        source = source_ref.get().to_dict() or {}
+        return _existing_transcript_publication(
+            self.client, source, context_id=lease.context_id,
+            draft_id=lease.draft_id, source_id=lease.source_id,
+            input_epoch=lease.input_epoch, text=publication.text,
+            manifest_data=publication.manifest_data, digest=publication.digest,
+            carrier_id=publication.carrier_id,
+        )
+
+    def _stage_transcript_parts(
+        self, publication: _TranscriptPublication, *, now: datetime,
+    ) -> tuple[StagedSourceInput, str] | None:
+        lease = publication.lease
+        # This preflight is deliberately read-only and cheaper than the final
+        # authority check. Staged parts remain immutable and unready until commit.
+        staged_file_id = self._audio_transcript_publication_current(
+            lease, attempt_id=publication.attempt_id,
+            carrier_id=publication.carrier_id, now=now,
+        )
+        if staged_file_id is None:
+            return None
+
+        from core.integrations.firestore.input_parts import (
+            stage_source_input_parts,
+            verify_staged_source_input_parts,
+        )
+
+        staged = stage_source_input_parts(
+            self.client, context_id=lease.context_id, draft_id=lease.draft_id,
+            source_id=lease.source_id, input_epoch=lease.input_epoch,
+            payload=publication.encoded,
+        )
+        if verify_staged_source_input_parts(self.client, staged) != publication.encoded:
+            raise ValueError("staged transcript parts do not reconstruct the source text")
+        return staged, staged_file_id
+
+    def _publish_transcript_transaction(
+        self, publication: _TranscriptPublication, *, staged: Any,
+        staged_file_id: str | None, now: datetime,
+    ) -> TelegramAudioTranscriptCommitResult:
+        lease = publication.lease
+        context_ref = _document_ref(self.client, f"{SESSIONS}/{lease.context_id}")
+        draft_ref, source_ref = _source_refs(
+            self.client, lease.context_id, lease.draft_id, lease.source_id,
+        )
+        slot_ref = _slot_ref(self.client, lease.slot_id)
+        stage_ref = _stage_ref(
+            self.client, lease.context_id, lease.draft_id, lease.source_id,
+            lease.input_epoch, "transcribe",
+        )
+        @firestore.transactional
+        def _txn(transaction: Any) -> TelegramAudioTranscriptCommitResult:
+            # Read every authority and identity before any write. The parts helper
+            # performs its own final transactional reads before setting ready.
+            context_snap = context_ref.get(transaction=transaction)
+            draft_snap = draft_ref.get(transaction=transaction)
+            source_snap = source_ref.get(transaction=transaction)
+            slot_snap = slot_ref.get(transaction=transaction)
+            stage_snap = stage_ref.get(transaction=transaction)
+            if not source_snap.exists:
+                return TelegramAudioTranscriptCommitResult.STALE
+            source = source_snap.to_dict() or {}
+
+            # A completed record is an idempotent read, even when this caller's
+            # lease was lost after the earlier transaction committed.
+            committed = (source.get("audio_input_state") == "transcribed"
+                         or source.get("transcription_state") == "completed")
+            existing_manifest = source.get("transcription_response_manifest")
+            existing_state = _text_checkpoint_state(
+                self.client, transaction, source, context_id=lease.context_id,
+                draft_id=lease.draft_id, source_id=lease.source_id,
+                input_epoch=lease.input_epoch,
+            )
+            if committed:
+                if (existing_state == "verified"
+                        and isinstance(existing_manifest, Mapping)
+                        and _existing_transcript_publication(
+                            self.client, source, context_id=lease.context_id,
+                            draft_id=lease.draft_id, source_id=lease.source_id,
+                            input_epoch=lease.input_epoch, text=publication.text,
+                            manifest_data=existing_manifest, digest=publication.digest,
+                            carrier_id=publication.carrier_id, transaction=transaction,
+                        )
+                        and dict(existing_manifest) == publication.manifest_data):
+                    return TelegramAudioTranscriptCommitResult.EXISTING
+                return TelegramAudioTranscriptCommitResult.STALE
+            if existing_state != "absent":
+                return TelegramAudioTranscriptCommitResult.STALE
+            if not all(snap.exists for snap in (context_snap, draft_snap, slot_snap, stage_snap)):
+                return TelegramAudioTranscriptCommitResult.STALE
+            draft = draft_snap.to_dict() or {}
+            slot = slot_snap.to_dict() or {}
+            stage_record = _stage_from(stage_snap.to_dict() or {})
+            processing = _processing(source)
+            expected_carrier = _accepted_audio_carrier(source)
+            current_file_id = source.get("latest_input_file_id") or source.get("audio_file_id")
+            if (not _matches_holder(
+                    source, slot, context_id=lease.context_id, draft_id=lease.draft_id,
+                    source_id=lease.source_id, epoch=lease.input_epoch,
+                    owner=lease.owner, fence=lease.fence, now=now,
+                )
+                    or processing.get("slot_id") != lease.slot_id
+                    or processing.get("active_attempt_id") != publication.attempt_id
+                    or stage_record.in_flight_attempt_id != publication.attempt_id
+                    or stage_record.state is not StageState.RUNNING
+                    or draft.get("draft_id") != lease.draft_id
+                    or draft.get("state") != "collecting"
+                    or draft.get("audio_preview_version") != 1
+                    or not isinstance(draft.get("ordered_message_ids"), list)
+                    or lease.source_id not in draft["ordered_message_ids"]
+                    or source.get("message_id") != lease.source_id
+                    or source.get("input_epoch") != lease.input_epoch
+                    or expected_carrier != publication.carrier_id
+                    or not current_file_id
+                    or (staged_file_id is not None and current_file_id != staged_file_id)
+                    or source.get("transcription_state") not in {"not_required", "pending", "processing"}):
+                return TelegramAudioTranscriptCommitResult.STALE
+
+            prepared_outbox = prepare_outbox_record_in_transaction(
+                self.client, transaction, publication.delivery_id,
+                target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+                generation=lease.input_epoch, schedule_at=now, now=now,
+                context_id=lease.context_id,
+            )
+            if prepared_outbox[3] is False:
+                # A stable ID can only be replayed with the complete same commit.
+                return TelegramAudioTranscriptCommitResult.STALE
+            delivery_snap = publication.delivery_ref.get(transaction=transaction)
+            if delivery_snap.exists:
+                return TelegramAudioTranscriptCommitResult.STALE
+
+            # Read the ready marker and every staged part before the first write.
+            if staged is not None:
+                from core.integrations.firestore.input_parts import publish_source_input_manifest
+                publish_source_input_manifest(self.client, transaction, staged)
+
+            source.update({
+                "transcription_state": "completed", "transcription_error": None,
+                "transcription_digest": publication.digest,
+                "transcription_byte_length": len(publication.encoded),
+                "transcription_response_manifest": publication.manifest_data,
+                "transcription_delivery_outbox_id": publication.delivery_id,
+                "audio_input_state": "transcribed",
+            })
+            if staged is None:
+                source["transcription_text"] = publication.text
+                source.pop("transcription_ref", None)
+            else:
+                source["transcription_text"] = None
+                source["transcription_ref"] = staged.input_ref
+            write_prepared_outbox_record(transaction, prepared_outbox)
+            transaction.set(publication.delivery_ref, publication.metadata)
+            transaction.set(source_ref, source)
+            return TelegramAudioTranscriptCommitResult.NEW
+
+        return _txn(self.client.transaction(max_attempts=5))
+
+    def _audio_transcript_publication_current(
+        self, lease: TelegramAudioSourceLease, *, attempt_id: str,
+        carrier_id: int, now: datetime,
+    ) -> str | None:
+        """Cheap read-only freshness check before staging immutable text parts."""
+        context_ref = _document_ref(self.client, f"{SESSIONS}/{lease.context_id}")
+        draft_ref, source_ref = _source_refs(
+            self.client, lease.context_id, lease.draft_id, lease.source_id,
+        )
+        source = source_ref.get().to_dict() or {}
+        draft = draft_ref.get().to_dict() or {}
+        context_exists = context_ref.get().exists
+        slot = _slot_ref(self.client, lease.slot_id).get().to_dict() or {}
+        stage_snapshot = _stage_ref(
+            self.client, lease.context_id, lease.draft_id, lease.source_id,
+            lease.input_epoch, "transcribe",
+        ).get()
+        processing = _processing(source)
+        file_id = source.get("latest_input_file_id") or source.get("audio_file_id")
+        current = (
+            context_exists
+            and
+            stage_snapshot.exists
+            and _matches_holder(
+                source, slot, context_id=lease.context_id, draft_id=lease.draft_id,
+                source_id=lease.source_id, epoch=lease.input_epoch,
+                owner=lease.owner, fence=lease.fence, now=now,
+            )
+            and processing.get("active_attempt_id") == attempt_id
+            and _stage_from(stage_snapshot.to_dict() or {}).in_flight_attempt_id == attempt_id
+            and draft.get("draft_id") == lease.draft_id
+            and draft.get("state") == "collecting"
+            and draft.get("audio_preview_version") == 1
+            and lease.source_id in draft.get("ordered_message_ids", [])
+            and source.get("input_epoch") == lease.input_epoch
+            and _accepted_audio_carrier(source) == carrier_id
+            and isinstance(file_id, str) and bool(file_id)
+        )
+        return file_id if current else None
+
     def audio_source_text_checkpoint_state(
         self, context_id: str, draft_id: str, source_id: int, input_epoch: int,
     ) -> TelegramAudioTextCheckpointState:
