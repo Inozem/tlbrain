@@ -335,6 +335,82 @@ def test_audio_barrier_precedes_ordered_preprocessing_analysis_and_classificatio
     assert repository.draft["source_manifest"] == original_manifest
 
 
+def test_frozen_manifest_order_flows_through_save_audio_and_preprocessing():
+    from services.connectors.telegram.audio import TelegramAudioTranscriber
+    from services.connectors.telegram.preprocessing import preprocess_messages
+
+    # Input storage order is C/A/B; the sealed manifest has its own order
+    # A/C/B, which conflicts with intake, message IDs, and source list order.
+    messages = [
+        {**_message(30, "third", sequence=1), "reliable_author_key": "user:30",
+         "transcription_state": "not_required"},
+        {**_message(10, "first", sequence=2), "reliable_author_key": "user:10",
+         "transcription_state": "not_required"},
+        {**_message(20, "second", sequence=3), "reliable_author_key": "user:20",
+         "transcription_state": "not_required"},
+    ]
+    repository = _Repository(messages=messages)
+    repository.draft["ordered_message_ids"] = [10, 30, 20]
+    events = []
+    pipeline = _Pipeline(events, receipt=_receipt(repository))
+
+    async def preprocess(rows, *, frozen_message_ids):
+        events.append("preprocess")
+        assert [row["message_id"] for row in rows] == [10, 30, 20]
+        prepared = preprocess_messages(rows, frozen_message_ids=frozen_message_ids)
+        events.append(("prepared_ids", [
+            source_id for utterance in prepared for source_id in utterance.source_message_ids
+        ]))
+        return prepared
+
+    async def analyze(prepared, *, context):
+        pipeline.contexts.append(copy.deepcopy(context))
+        return {"items": [row["text"] for row in prepared], "context": context}
+
+    pipeline.analyze = analyze
+    workflow = _save_type()(
+        repository=repository,
+        audio_transcriber=TelegramAudioTranscriber(telegram_client=None, repository=repository),
+        context_id="telegram-context-1",
+        preprocess=preprocess,
+        analyze=pipeline.analyze,
+        classify=pipeline.classify,
+        save=pipeline.save,
+    )
+
+    _run(workflow.save(
+        draft_id="draft-original", intent_id="intent-1", operation_id="operation-1",
+    ))
+
+    assert ("prepared_ids", [10, 30, 20]) in events
+    assert [
+        source_id
+        for row in pipeline.contexts[0]["messages"]
+        for source_id in row["source_message_ids"]
+    ] == [10, 30, 20]
+    assert pipeline.saved_inputs[0]["items"] == ["first", "third", "second"]
+
+
+@pytest.mark.parametrize("frozen_ids", [[1, 2], None, "1", 1, ["1"]])
+def test_incomplete_or_malformed_frozen_sealed_input_is_rejected_before_save(frozen_ids):
+    from services.connectors.telegram.save import TelegramSaveError
+
+    repository = _Repository(messages=[_message(1, "only source")])
+    repository.draft["ordered_message_ids"] = frozen_ids
+    events = []
+    pipeline = _Pipeline(events, receipt=_receipt(repository))
+    workflow = _workflow(repository, events, pipeline)
+
+    with pytest.raises(TelegramSaveError):
+        _run(workflow.save(
+            draft_id="draft-original", intent_id="intent-1", operation_id="operation-1",
+        ))
+    assert workflow.status == {
+        "stage": "load", "state": "failed", "error_code": "invalid_input",
+    }
+    assert not events
+
+
 @pytest.mark.parametrize("empty_text", ["", " \n\t"])
 def test_cached_classification_projection_skips_empty_rows_for_core_save(empty_text):
     from core.dialogs.classification import FolderSelectionResult

@@ -20,6 +20,7 @@ from core.operations.retries import (
     ConfirmedStageSuccess,
     UnknownOutcome,
 )
+from services.connectors.telegram.source_order import order_messages
 
 
 logger = logging.getLogger(__name__)
@@ -137,8 +138,9 @@ class TelegramAudioTranscriber:
         retry_governor: Any = None,
         operation_id: str | None = None,
         operation_lease: Any = None,
+        frozen_message_ids: Sequence[int] | None = None,
     ) -> Any:
-        ordered = sorted(messages, key=lambda item: _get(item, "intake_sequence", 0))
+        ordered = order_messages(messages, frozen_message_ids=frozen_message_ids)
         semaphore = asyncio.Semaphore(_MAX_CONCURRENT_TRANSCRIPTIONS)
 
         async def run_one(message: Any) -> tuple[int, Any]:

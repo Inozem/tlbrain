@@ -12,6 +12,10 @@ from google.cloud import firestore
 
 from core.integrations.firestore.operation_queue import OPERATIONS_SUBCOLLECTION
 from services.connectors.telegram.models import TelegramDraftState
+from services.connectors.telegram.source_order import (
+    TELEGRAM_RECEIVED_MESSAGE_ID_V1,
+    order_message_ids,
+)
 from services.connectors.telegram.repository._common import (
     SESSIONS,
     _aware,
@@ -38,7 +42,7 @@ class _SaveConfirmationState:
     draft_id: str
     message_ids: list[int]
     manifest_path: str
-    manifest_digest: str
+    manifest_digest: str | None
 
 
 def _manifest_digest(draft_id: str, message_ids: list[int]) -> str:
@@ -48,6 +52,14 @@ def _manifest_digest(draft_id: str, message_ids: list[int]) -> str:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")).hexdigest()
+
+
+def _valid_message_id_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and all(type(message_id) is int and message_id > 0 for message_id in value)
+        and len(set(value)) == len(value)
+    )
 
 
 def _route_identity_matches(operation: Mapping[str, Any], draft_id: str) -> bool:
@@ -188,7 +200,6 @@ def _load_seal_state(
                 control_snapshot = receipt_control_ref.get(transaction=transaction)
                 receipt_control = (control_snapshot.to_dict() or {}
                                   if control_snapshot.exists else None)
-    digest = _manifest_digest(draft_id, captured_ids)
     return _SaveConfirmationState(
         context_ref=context_ref,
         operation_ref=operation_ref,
@@ -205,26 +216,48 @@ def _load_seal_state(
         draft_id=draft_id,
         message_ids=captured_ids,
         manifest_path=f"{SESSIONS}/{context_id}/drafts/{draft_id}/save_manifests/{operation_id}",
-        manifest_digest=digest,
+        manifest_digest=None,
     )
 
 
 def _matching_seal(state: _SaveConfirmationState, operation_id: str) -> bool:
     """Check whether the captured draft and manifest already prove this save."""
     draft, manifest = state.draft, state.manifest
+    frozen_ids = draft.get("ordered_message_ids")
+    manifest_ids = manifest.get("ordered_message_ids") if manifest is not None else None
+    versioned = draft.get("order_version") == TELEGRAM_RECEIVED_MESSAGE_ID_V1
+    same_composition = (
+        _valid_message_id_list(frozen_ids) and _valid_message_id_list(manifest_ids)
+        and (set(frozen_ids) == set(state.message_ids) if versioned
+             else frozen_ids == state.message_ids)
+    )
+    exact_frozen_manifest = (
+        _valid_message_id_list(frozen_ids) and frozen_ids == manifest_ids
+        and draft.get("manifest_digest") == _manifest_digest(state.draft_id, manifest_ids)
+        and manifest is not None
+        and manifest.get("manifest_digest") == draft.get("manifest_digest")
+    )
     return (
         draft.get("state") == TelegramDraftState.PROCESSING.value
-        and draft.get("ordered_message_ids") == state.message_ids
+        and same_composition
+        and exact_frozen_manifest
         and draft.get("manifest_ref") == state.manifest_path
-        and draft.get("manifest_digest") == state.manifest_digest
         and draft.get("active_save_operation_id") == operation_id
         and draft.get("immutable_save_intent_id") == operation_id
         and manifest is not None
         and manifest.get("draft_id") == state.draft_id
-        and manifest.get("ordered_message_ids") == state.message_ids
-        and manifest.get("manifest_digest") == state.manifest_digest
         and manifest.get("save_operation_id") == operation_id
     )
+
+
+def _captured_membership_matches(state: _SaveConfirmationState) -> bool:
+    """Keep the accepted cutoff exact while allowing its v1 order to be canonicalized."""
+    current = state.draft.get("ordered_message_ids")
+    if not _valid_message_id_list(current) or len(current) != len(state.message_ids):
+        return False
+    if state.draft.get("order_version") == TELEGRAM_RECEIVED_MESSAGE_ID_V1:
+        return set(current) == set(state.message_ids)
+    return current == state.message_ids
 
 
 def _route_is_bound(state: _SaveConfirmationState, operation_id: str) -> bool:
@@ -264,7 +297,7 @@ def _persist_confirmation(
 
     if (
         state.draft.get("state") != TelegramDraftState.COLLECTING.value
-        or state.draft.get("ordered_message_ids") != state.message_ids
+        or not _captured_membership_matches(state)
         or state.manifest is not None
         or state.draft.get("manifest_ref") is not None
         or state.draft.get("manifest_digest") is not None
@@ -272,6 +305,13 @@ def _persist_confirmation(
         or state.draft.get("immutable_save_intent_id") is not None
     ):
         return False
+
+    # Older accepted commands may still carry the FIFO cutoff. Preserve that
+    # command record, but canonicalize its identical composition on first seal.
+    state.message_ids = order_message_ids(
+        state.message_ids, order_version=state.draft.get("order_version"),
+    )
+    state.manifest_digest = _manifest_digest(state.draft_id, state.message_ids)
 
     route = dict(state.operation.get("route_result") or {})
     route.update({"kind": "save", "target_draft_id": state.draft_id})
@@ -282,6 +322,7 @@ def _persist_confirmation(
     })
     state.draft.update({
         "state": TelegramDraftState.PROCESSING.value,
+        "ordered_message_ids": state.message_ids,
         "sealed_at": now,
         "manifest_ref": state.manifest_path,
         "manifest_digest": state.manifest_digest,

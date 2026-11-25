@@ -22,6 +22,10 @@ from core.integrations.firestore.operation_queue import (
     validate_context_queue_lease,
 )
 from services.connectors.telegram.models import TelegramDraftState, build_context_id
+from services.connectors.telegram.source_order import (
+    TELEGRAM_RECEIVED_MESSAGE_ID_V1,
+    order_message_ids,
+)
 from services.connectors.telegram.repository._common import (
     NOTIFICATIONS,
     SESSIONS,
@@ -202,6 +206,10 @@ def _load_command_snapshot(
         draft_id, draft_ref, draft_data = None, None, {}
 
     message_ids = tuple(int(value) for value in draft_data.get("ordered_message_ids", ()))
+    if draft_data.get("order_version") == TELEGRAM_RECEIVED_MESSAGE_ID_V1:
+        message_ids = tuple(order_message_ids(
+            message_ids, order_version=TELEGRAM_RECEIVED_MESSAGE_ID_V1,
+        ))
     cutoff_sequence = int(context.get("next_intake_sequence", 1)) - 1
     predecessor_id = context.get("queue_tail_operation_id")
     predecessor_operation_id = predecessor_id if isinstance(predecessor_id, str) and predecessor_id else None

@@ -17,6 +17,11 @@ from services.connectors.telegram.models import (
     TelegramDraftState,
     TelegramTranscriptionState,
 )
+from services.connectors.telegram.source_order import (
+    TELEGRAM_RECEIVED_MESSAGE_ID_V1,
+    order_message_ids,
+    order_messages,
+)
 from services.connectors.telegram.repository._common import (
     SESSIONS,
     _aware,
@@ -687,10 +692,39 @@ class _TelegramDraftMixin:
         return _txn(self.client.transaction(max_attempts=5))
 
 
+    def _frozen_message_ids(self, draft: Mapping[str, Any], *, draft_path: str) -> list[int] | None:
+        manifest_ref = draft.get("manifest_ref")
+        digest = draft.get("manifest_digest")
+        intent_id = draft.get("immutable_save_intent_id")
+        active_operation_id = draft.get("active_save_operation_id")
+        prefix = f"{draft_path}/save_manifests/"
+        if (not isinstance(manifest_ref, str) or not manifest_ref.startswith(prefix)
+                or not isinstance(digest, str) or not digest
+                or not isinstance(intent_id, str) or not intent_id
+                or not isinstance(active_operation_id, str) or not active_operation_id
+                or manifest_ref != prefix + active_operation_id):
+            return None
+        ids = draft.get("ordered_message_ids")
+        if (not isinstance(ids, list) or not ids
+                or any(type(message_id) is not int or message_id <= 0 for message_id in ids)):
+            return None
+        return ids
+
     def get_draft(self, context_id: str, draft_id: str) -> dict[str, Any] | None:
         context_id, draft_id = _identifier(context_id, "context_id"), _identifier(draft_id, "draft_id")
-        snapshot = _document_ref(self.client, f"{SESSIONS}/{context_id}/drafts/{draft_id}").get()
-        return _draft_from(snapshot.to_dict() or {}) if snapshot.exists else None
+        ref = _document_ref(self.client, f"{SESSIONS}/{context_id}/drafts/{draft_id}")
+        snapshot = ref.get()
+        if not snapshot.exists:
+            return None
+        data = snapshot.to_dict() or {}
+        result = _draft_from(data)
+        if (data.get("state") == TelegramDraftState.COLLECTING.value
+              and not data.get("manifest_ref")
+              and data.get("order_version") == TELEGRAM_RECEIVED_MESSAGE_ID_V1):
+            result["ordered_message_ids"] = order_message_ids(
+                data.get("ordered_message_ids", ()), order_version=TELEGRAM_RECEIVED_MESSAGE_ID_V1,
+            )
+        return result
 
     def mark_sealed_save_failed(
         self, context_id: str, draft_id: str, *, operation_id: str, owner: str,
@@ -747,10 +781,16 @@ class _TelegramDraftMixin:
     def list_messages(self, context_id: str, draft_id: str) -> list[dict[str, Any]]:
         context_id, draft_id = _identifier(context_id, "context_id"), _identifier(draft_id, "draft_id")
         ref = _document_ref(self.client, f"{SESSIONS}/{context_id}/drafts/{draft_id}")
+        draft = ref.get().to_dict() or {}
         snapshots = list(ref.collection("messages").stream())
         result = [snapshot.to_dict() or {} for snapshot in snapshots]
-        result.sort(key=lambda row: (row["intake_sequence"], row["message_id"]))
-        return result
+        draft_path = f"{SESSIONS}/{context_id}/drafts/{draft_id}"
+        frozen_ids = self._frozen_message_ids(draft, draft_path=draft_path)
+        return order_messages(
+            result,
+            order_version=draft.get("order_version"),
+            frozen_message_ids=frozen_ids,
+        )
 
 
     def checkpoint_transcription(

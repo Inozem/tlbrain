@@ -7,7 +7,9 @@ preprocessing boundaries.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
+import json
 import os
 import socket
 from datetime import datetime, timedelta, timezone
@@ -439,3 +441,154 @@ def test_unversioned_legacy_sources_keep_intake_order_and_frozen_manifest(
     prepared_ids, _ = _prepared_ids(loaded["messages"])
     assert loaded_ids == list(frozen_ids)
     assert prepared_ids == list(frozen_ids)
+
+
+def test_prior_fifo_cutoff_seals_canonically_and_confirm_replay_is_exact(firestore_fake):
+    repository, client = _repository(firestore_fake)
+    intake = _intake(repository)
+    _, accepted = _forwarded_abc(intake)
+    context_id = _value(accepted["A"], "context_id")
+    draft_id = _value(accepted["A"], "draft_id")
+    save_command = intake.handle_update({
+        "update_id": 104,
+        "message": {
+            "message_id": 504, "date": int(NOW.timestamp()),
+            "chat": {"id": CHAT_ID, "type": "private"},
+            "from": {"id": USER_ID}, "text": "save",
+        },
+    })
+    assert tuple(_value(save_command, "snapshot_message_ids")) == (501, 502, 503)
+    context_ref = client.collection("telegram_sessions").document(context_id)
+    draft_ref = context_ref.collection("drafts").document(draft_id)
+    # New public reads are canonical, while storage remains FIFO until sealing.
+    assert repository.get_draft(context_id, draft_id)["ordered_message_ids"] == [501, 502, 503]
+    assert draft_ref.get().to_dict()["ordered_message_ids"] == [503, 501, 502]
+
+    # Recreate a command accepted by the pre-T004 path. The accepted cutoff is
+    # immutable even though first sealing canonicalizes its exact composition.
+    command_ref = context_ref.collection("commands").document("104")
+    command_ref.update({"cutoff_message_ids": [503, 501, 502]})
+    lease = claim_head(client, context_ref, owner="source-order-cutoff", now=NOW)
+    assert lease is not None
+    assert repository.confirm_save_command(
+        context_id, lease.operation_id, owner=lease.owner, fence=lease.fence, now=NOW,
+    ) is True
+
+    sealed = repository.get_draft(context_id, draft_id)
+    digest = sealed["manifest_digest"]
+    intent = sealed["immutable_save_intent_id"]
+    manifest = draft_ref.collection("save_manifests").document(lease.operation_id).get().to_dict()
+    assert sealed["ordered_message_ids"] == [501, 502, 503]
+    assert manifest["ordered_message_ids"] == [501, 502, 503]
+    assert manifest["manifest_digest"] == digest
+    assert command_ref.get().to_dict()["cutoff_message_ids"] == [503, 501, 502]
+
+    assert repository.confirm_save_command(
+        context_id, lease.operation_id, owner=lease.owner, fence=lease.fence, now=NOW,
+    ) is True
+    replayed = repository.get_draft(context_id, draft_id)
+    replay_manifest = draft_ref.collection("save_manifests").document(lease.operation_id).get().to_dict()
+    assert replayed["ordered_message_ids"] == [501, 502, 503]
+    assert replayed["manifest_digest"] == digest
+    assert replayed["immutable_save_intent_id"] == intent
+    assert replay_manifest["ordered_message_ids"] == [501, 502, 503]
+    assert replay_manifest["manifest_digest"] == digest
+
+
+def test_frozen_manifest_order_wins_over_v1_and_intake_order(firestore_fake):
+    repository, client = _repository(firestore_fake)
+    intake = _intake(repository)
+    _, accepted = _forwarded_abc(intake)
+    context_id = _value(accepted["A"], "context_id")
+    draft_id = _value(accepted["A"], "draft_id")
+    save_command = intake.handle_update({
+        "update_id": 104,
+        "message": {
+            "message_id": 504, "date": int(NOW.timestamp()),
+            "chat": {"id": CHAT_ID, "type": "private"},
+            "from": {"id": USER_ID}, "text": "save",
+        },
+    })
+    assert tuple(_value(save_command, "snapshot_message_ids")) == (501, 502, 503)
+    context_ref = client.collection("telegram_sessions").document(context_id)
+    lease = claim_head(client, context_ref, owner="source-order-frozen", now=NOW)
+    assert lease is not None
+    assert repository.confirm_save_command(
+        context_id, lease.operation_id, owner=lease.owner, fence=lease.fence, now=NOW,
+    ) is True
+
+    # Model a previously sealed manifest whose order differs from both the
+    # original intake order (C/A/B) and v1 message-ID order (A/B/C).
+    frozen_ids = [501, 503, 502]
+    digest = hashlib.sha256(json.dumps(
+        {"draft_id": draft_id, "message_ids": frozen_ids},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    draft_ref = context_ref.collection("drafts").document(draft_id)
+    draft_ref.update({"ordered_message_ids": frozen_ids, "manifest_digest": digest})
+    manifest_ref = draft_ref.collection("save_manifests").document(lease.operation_id)
+    manifest_ref.update({"ordered_message_ids": frozen_ids, "manifest_digest": digest})
+
+    # Numbered retries publish a manifest for the active operation while
+    # retaining the original save intent.
+    retry_manifest_path = (
+        f"telegram_sessions/{context_id}/drafts/{draft_id}/"
+        "save_manifests/retry-operation-2"
+    )
+    draft_ref.update({
+        "active_save_operation_id": "retry-operation-2",
+        "manifest_ref": retry_manifest_path,
+    })
+    assert repository.get_draft(context_id, draft_id)["ordered_message_ids"] == frozen_ids
+    assert [row["message_id"] for row in repository.list_messages(context_id, draft_id)] == frozen_ids
+    draft_ref.update({
+        "active_save_operation_id": lease.operation_id,
+        "manifest_ref": f"telegram_sessions/{context_id}/drafts/{draft_id}/"
+                        f"save_manifests/{lease.operation_id}",
+    })
+
+    from services.connectors.telegram.runtime.save_repository import FirestoreTelegramSaveRepository
+    save_repository = FirestoreTelegramSaveRepository(
+        repository, context_id=context_id, operation_id=lease.operation_id,
+        owner=lease.owner, fence=lease.fence, clock=lambda: NOW,
+    )
+    loaded = asyncio.run(
+        save_repository.load_sealed_draft(draft_id), loop_factory=_selector_loop
+    )
+    assert loaded is not None
+    public_draft = repository.get_draft(context_id, draft_id)
+    assert public_draft["ordered_message_ids"] == frozen_ids
+    assert public_draft["manifest_digest"] == digest
+    assert public_draft["immutable_save_intent_id"] == lease.operation_id
+
+    # Runtime reorders from its verified manifest IDs even if list_messages
+    # returns an arbitrary order.
+    original_list_messages = repository.list_messages
+    repository.list_messages = lambda *args: list(reversed(original_list_messages(*args)))
+    try:
+        loaded = asyncio.run(
+            save_repository.load_sealed_draft(draft_id), loop_factory=_selector_loop
+        )
+    finally:
+        repository.list_messages = original_list_messages
+    assert loaded is not None
+    loaded_ids = [row["message_id"] for row in loaded["messages"]]
+    assert loaded_ids == frozen_ids
+    prepared = importlib.import_module(
+        "services.connectors.telegram.preprocessing"
+    ).preprocess_messages(loaded["messages"], frozen_message_ids=frozen_ids)
+    prepared_ids = [
+        source_id for utterance in prepared for source_id in _value(utterance, "source_message_ids")
+    ]
+    assert prepared_ids == frozen_ids
+
+    from services.connectors.telegram.audio import TelegramAudioTranscriber
+
+    analyzed_ids = asyncio.run(
+        TelegramAudioTranscriber(telegram_client=None, repository=None).process_messages(
+            loaded["messages"], draft_id=draft_id, frozen_message_ids=frozen_ids,
+            analyze=lambda rows: [row["message_id"] for row in rows],
+        ),
+        loop_factory=_selector_loop,
+    )
+    assert analyzed_ids == frozen_ids

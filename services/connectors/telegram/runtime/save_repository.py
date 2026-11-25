@@ -12,6 +12,7 @@ from core.integrations.firestore.operation_queue import validate_context_queue_l
 from core.integrations.firestore.input_parts import MAX_PART_BYTES
 from services.connectors.telegram.repository import SESSIONS
 from services.connectors.telegram.repository._common import _document_ref
+from services.connectors.telegram.source_order import order_messages
 
 
 async def _offload(function: Any, /, *args: Any, **kwargs: Any) -> Any:
@@ -151,7 +152,7 @@ class FirestoreTelegramSaveRepository:
         wanted = set(ids or ())
         messages = [row for row in self.repository.list_messages(self.context_id, draft_id)
                     if row.get("message_id") in wanted]
-        messages.sort(key=lambda row: (row.get("intake_sequence", 0), row.get("message_id", 0)))
+        messages = order_messages(messages, frozen_message_ids=ids)
         if [row.get("message_id") for row in messages] != ids:
             return None
         return {

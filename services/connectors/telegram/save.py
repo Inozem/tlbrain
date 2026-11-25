@@ -18,6 +18,7 @@ from core.dialogs.classification import FolderSelectionResult
 from services.connectors.telegram.context import build_save_analysis_context
 from services.connectors.telegram.preprocessing import preprocess_messages
 from services.connectors.telegram.save_checkpoints import STAGE_PAYLOAD_REF_FIELD, stage_payload_ref
+from services.connectors.telegram.source_order import order_messages
 
 
 def _get(value: Any, name: str, default: Any = None) -> Any:
@@ -32,14 +33,16 @@ def _safe_id(value: Any, name: str) -> str:
     return value
 
 
-def _ordered(messages: Sequence[Any]) -> list[Any]:
+def _ordered(
+    messages: Sequence[Any], *, frozen_message_ids: Sequence[int] | None = None,
+) -> list[Any]:
     rows = list(messages)
     for row in rows:
         message_id = _get(row, "message_id")
         sequence = _get(row, "intake_sequence")
         if type(message_id) is not int or type(sequence) is not int:
             raise ValueError("sealed message ordering is malformed")
-    return sorted(rows, key=lambda row: (_get(row, "intake_sequence"), _get(row, "message_id")))
+    return order_messages(rows, frozen_message_ids=frozen_message_ids)
 
 
 def _dialog_date(messages: Sequence[Any]) -> str:
@@ -184,6 +187,7 @@ class _SealedInput:
     manifest_digest: str
     dialog_date: str
     messages: tuple[Any, ...]
+    frozen_message_ids: tuple[int, ...] | None
 
 
 class TelegramSaveError(RuntimeError):
@@ -262,14 +266,28 @@ class TelegramSaveWorkflow:
         if not messages or len(messages) != len(manifest):
             raise ValueError("sealed source manifest is incomplete")
 
-        ordered = _ordered(messages)
-        manifest_ordered = _ordered(manifest)
+        frozen_ids = draft.get("ordered_message_ids")
+        if "ordered_message_ids" in draft:
+            if (not isinstance(frozen_ids, Sequence) or isinstance(frozen_ids, (str, bytes))
+                    or not frozen_ids
+                    or any(type(message_id) is not int or message_id <= 0
+                           for message_id in frozen_ids)
+                    or len(set(frozen_ids)) != len(frozen_ids)):
+                raise ValueError("sealed source message IDs are malformed")
+        else:
+            frozen_ids = None
+        ordered = _ordered(messages, frozen_message_ids=frozen_ids)
+        manifest_ordered = _ordered(manifest, frozen_message_ids=frozen_ids)
         message_identity = lambda rows: [
             (_get(row, "message_id"), _get(row, "intake_sequence")) for row in rows
         ]
         if message_identity(ordered) != message_identity(manifest_ordered):
             raise ValueError("sealed source manifest does not match draft messages")
-
+        if frozen_ids is not None:
+            ordered_ids = [_get(row, "message_id") for row in ordered]
+            manifest_ids = [_get(row, "message_id") for row in manifest_ordered]
+            if ordered_ids != list(frozen_ids) or manifest_ids != list(frozen_ids):
+                raise ValueError("sealed source manifest is incomplete")
         context_id = (
             self.context_id
             or _get(draft, "context_id")
@@ -282,6 +300,7 @@ class TelegramSaveWorkflow:
             manifest_digest=digest,
             dialog_date=_dialog_date(ordered),
             messages=tuple(ordered),
+            frozen_message_ids=tuple(frozen_ids) if frozen_ids is not None else None,
         )
 
     async def _analyze_prepared(
@@ -294,11 +313,17 @@ class TelegramSaveWorkflow:
         operation_id: str,
         retry_governor: Any,
         operation_lease: Any,
+        frozen_message_ids: Sequence[int] | None,
     ) -> Any:
         self._stage("preparation")
 
         async def prepare_for_checkpoint():
-            prepared = await _await(self.preprocess(messages))
+            preprocess_args = {}
+            if frozen_message_ids is not None and _call_supports(
+                self.preprocess, "frozen_message_ids",
+            ):
+                preprocess_args["frozen_message_ids"] = frozen_message_ids
+            prepared = await _await(self.preprocess(messages, **preprocess_args))
             if not isinstance(prepared, Sequence) or isinstance(prepared, (str, bytes)):
                 if retry_governor is not None and operation_lease is not None:
                     raise ValueError("prepared utterances are malformed")
@@ -414,12 +439,17 @@ class TelegramSaveWorkflow:
                 operation_id=operation_id,
                 retry_governor=retry_governor,
                 operation_lease=operation_lease,
+                frozen_message_ids=sealed.frozen_message_ids,
             )
 
         audio_args = {"draft_id": sealed.draft_id, "analyze": analyze_after_transcription}
         if retry_governor is not None and operation_lease is not None:
             audio_args.update(retry_governor=retry_governor, operation_id=operation_id,
                               operation_lease=operation_lease)
+        if (sealed.frozen_message_ids is not None
+                and _call_supports(self.audio_transcriber.process_messages,
+                                  "frozen_message_ids")):
+            audio_args["frozen_message_ids"] = sealed.frozen_message_ids
         result = await _await(self.audio_transcriber.process_messages(sealed.messages, **audio_args))
         self._stage("classification")
         topic_hint = None

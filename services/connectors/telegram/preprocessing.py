@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from services.connectors.telegram.source_order import order_messages
+
 from services.connectors.telegram.models import PreparedUtterance
 
 
@@ -75,15 +77,11 @@ def _is_merge_eligible(author: str | None, word_count: int) -> bool:
     return author is not None and word_count < 50
 
 
-def preprocess_messages(messages: Sequence[Any]) -> list[PreparedUtterance]:
+def preprocess_messages(
+    messages: Sequence[Any], *, frozen_message_ids: Sequence[int] | None = None,
+) -> list[PreparedUtterance]:
     """Restore source order and combine eligible contiguous author messages."""
-    ordered = sorted(
-        messages,
-        key=lambda message: (
-            int(_get(message, "intake_sequence")),
-            int(_get(message, "message_id")),
-        ),
-    )
+    ordered = order_messages(messages, frozen_message_ids=frozen_message_ids)
 
     prepared: list[PreparedUtterance] = []
     block_messages: list[Any] = []
