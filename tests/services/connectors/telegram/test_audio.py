@@ -20,6 +20,7 @@ import os
 import re
 import socket
 import threading
+import struct
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +34,11 @@ from core.operations.retries import (
     RetryBudgetExceeded, RetryGovernor, UnknownOutcome, ReconciledStageFailure,
 )
 from services.connectors.telegram.repository import SESSIONS
+from tests.fixtures.telegram_audio_media import (
+    AUDIO_SAMPLES, INLINE_REQUEST_LIMIT_BYTES, MAX_AUDIO_BYTES, OGG_CORRUPT,
+    OGG_OPUS, OGG_UNSUPPORTED_STREAM, TRANSCRIPTIONS,
+    size_boundary_sample,
+)
 
 
 pytestmark = pytest.mark.offline
@@ -40,7 +46,8 @@ pytestmark = pytest.mark.offline
 MODEL = "gemini-3.5-transcribe"
 BOT_TOKEN = "synthetic-telegram-bot-token"
 TEMP_URL = f"https://files.telegram.test/file/bot{BOT_TOKEN}/synthetic.ogg"
-AUDIO_BYTES = b"synthetic-private-audio-bytes"
+AUDIO_BYTES = OGG_OPUS
+_AUTO_DOWNLOAD_SIZE = object()
 
 
 def _field(value, name):
@@ -59,19 +66,22 @@ def _service(telegram, repository, gemini_factory, **kwargs):
     )
 
 
-def _message(message_id, *, intake_sequence=None, file_id=None):
-    return {
+def _message(message_id, *, intake_sequence=None, file_id=None, audio_mime_type=None):
+    message = {
         "message_id": message_id,
         "intake_sequence": message_id if intake_sequence is None else intake_sequence,
         "audio_file_id": file_id or f"file-{message_id}",
     }
+    if audio_mime_type is not None:
+        message["audio_mime_type"] = audio_mime_type
+    return message
 
 
-def _download(data=AUDIO_BYTES, *, mime_type="audio/ogg", size=None):
+def _download(data=AUDIO_BYTES, *, mime_type="audio/ogg", size=_AUTO_DOWNLOAD_SIZE):
     return {
         "data": data,
         "mime_type": mime_type,
-        "size": len(data) if size is None else size,
+        "size": len(data) if size is _AUTO_DOWNLOAD_SIZE else size,
         "temporary_url": TEMP_URL,
     }
 
@@ -119,6 +129,53 @@ def _serialized_request(call):
     # The model is selected in the request URL; this counts the serialized body.
     body = {"contents": request["contents"], "generationConfig": request["generationConfig"]}
     return json.dumps(body, separators=(",", ":")).encode()
+
+
+def _read_pcm_wav(payload, *, include_samples=True):
+    assert payload[:4] == b"RIFF" and payload[8:12] == b"WAVE"
+    riff_end = struct.unpack_from("<I", payload, 4)[0] + 8
+    assert 12 <= riff_end <= len(payload)
+    chunks = {}
+    offset = 12
+    while offset < riff_end:
+        assert offset + 8 <= riff_end
+        name, size = struct.unpack_from("<4sI", payload, offset)
+        start = offset + 8
+        end = start + size
+        assert end <= riff_end
+        assert name not in chunks
+        chunks[name] = payload[start:start + size]
+        offset = end + (size & 1)
+        assert offset <= riff_end
+    assert offset == riff_end
+    fmt = chunks[b"fmt "]
+    assert len(fmt) >= 16
+    format_tag, channels, rate, byte_rate, block_align, bits_per_sample = struct.unpack_from("<HHIIHH", fmt)
+    assert channels > 0
+    assert bits_per_sample == 16
+    if format_tag == 0xFFFE:
+        assert len(fmt) >= 40
+        assert struct.unpack_from("<H", fmt, 24)[0] == 1  # PCM subformat
+    frames = chunks[b"data"]
+    frame_size = channels * 2
+    assert block_align == frame_size
+    assert byte_rate == rate * frame_size
+    assert len(frames) % frame_size == 0
+    samples = struct.unpack("<" + "h" * (len(frames) // 2), frames) if include_samples else None
+    return rate, channels, format_tag, len(frames) // frame_size, samples
+
+
+def _provider_audio_payload(call, files):
+    part = call["contents"]
+    inline = getattr(part, "inline_data", None)
+    if inline is not None:
+        return inline.data, inline.mime_type
+    file_data = part.file_data
+    return files.payload_by_uri[file_data.file_uri], file_data.mime_type
+
+
+def _base64_wire_size(length):
+    return 4 * ((length + 2) // 3)
 
 
 class _Telegram:
@@ -239,6 +296,18 @@ class _GeminiFactory:
         return client
 
 
+class _CaptureModels:
+    """Capture the selected Gemini part without encoding large test payloads again."""
+
+    def __init__(self):
+        self.calls = []
+        self.file_payloads = {}
+
+    async def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(text="synthetic transcript")
+
+
 class _Files:
     def __init__(self):
         self.uploaded = []
@@ -328,7 +397,7 @@ def test_telegram_audio_uses_transcribe_verbatim_auto_detection_and_one_attempt(
     parts = _wire_parts(wire_contents)
     assert len(parts) == 1
     assert set(parts[0]) == {"inlineData"}
-    assert parts[0]["inlineData"]["data"] == base64.b64encode(AUDIO_BYTES).decode("ascii")
+    assert parts[0]["inlineData"]["data"] == base64.urlsafe_b64encode(AUDIO_BYTES).decode("ascii")
     assert parts[0]["inlineData"]["mimeType"] == "audio/ogg"
     config = _config_wire(request["config"])
     audio_config = config.get("audioTranscriptionConfig", config.get("audio_transcription_config"))
@@ -341,7 +410,11 @@ def test_telegram_audio_uses_transcribe_verbatim_auto_detection_and_one_attempt(
 
 
 def test_two_concurrent_transcriptions_keep_message_checkpoints_and_intake_order():
-    audios = [b"audio-one", b"audio-two", b"audio-three", b"audio-four"]
+    audios = [
+        OGG_OPUS, AUDIO_SAMPLES["audio/aac"], AUDIO_SAMPLES["audio/flac"],
+        AUDIO_SAMPLES["audio/wav"],
+    ]
+    mimes = ["audio/ogg", "audio/aac", "audio/flac", "audio/wav"]
     message_ids = [10, 20, 30, 40]
     transcripts = ["transcript one", "transcript two", "transcript three", "transcript four"]
     models = _Models(
@@ -349,7 +422,10 @@ def test_two_concurrent_transcriptions_keep_message_checkpoints_and_intake_order
         delay_by_audio={audios[0]: 0.08, audios[1]: 0.001, audios[2]: 0.02, audios[3]: 0.001},
     )
     factory = _GeminiFactory(models)
-    telegram = _Telegram({f"file-{mid}": _download(data) for mid, data in zip(message_ids, audios)})
+    telegram = _Telegram({
+        f"file-{mid}": _download(data, mime_type=mime)
+        for mid, data, mime in zip(message_ids, audios, mimes)
+    })
     repository = _Repository()
     analyzed = []
     checkpoints_when_analyzed = []
@@ -389,8 +465,8 @@ def test_two_concurrent_transcriptions_keep_message_checkpoints_and_intake_order
 @pytest.mark.parametrize(
     ("download", "limit", "error"),
     [
-        (_download(size=101), 100, "size"),
-        (_download(mime_type="application/octet-stream"), 1000, "MIME"),
+        (_download(size=10_001), 10_000, "size"),
+        (_download(b"<html>not an audio container</html>", mime_type="audio/ogg"), 1000, None),
         (FileNotFoundError("synthetic Telegram file unavailable"), 1000, "unavailable"),
     ],
 )
@@ -401,11 +477,14 @@ def test_invalid_audio_stops_before_analysis_and_keeps_draft_recoverable(
     source_message = {"message_id": 1, "intake_sequence": 1, "text": "sealed source text", "audio_file_id": "file-1"}
     repository = _Repository([source_message])
     original_source = copy.deepcopy((repository.draft["messages"], repository.draft["source_manifest"]))
-    factory = _GeminiFactory(_Models({AUDIO_BYTES: "must not be used"}))
+    factory = _GeminiFactory(_CaptureModels())
     analyzed = []
     service = _service(telegram, repository, factory, max_audio_bytes=limit)
 
-    with pytest.raises((ValueError, FileNotFoundError), match=error):
+    expected_error = pytest.raises(ValueError) if error is None else pytest.raises(
+        (ValueError, FileNotFoundError), match=error,
+    )
+    with expected_error:
         _run(service.process_messages(
             [_message(1)], draft_id="draft-recoverable", analyze=lambda rows: analyzed.append(rows)
         ))
@@ -414,10 +493,11 @@ def test_invalid_audio_stops_before_analysis_and_keeps_draft_recoverable(
     assert (repository.draft["messages"], repository.draft["source_manifest"]) == original_source
     assert telegram.requested == ["file-1"]
     assert factory.models.calls == []
+    assert factory.files.uploaded == []
 
 
 def test_inline_or_files_api_uses_serialized_wire_body_at_limit_boundaries():
-    audio = b"tiny-audio"
+    audio = OGG_OPUS
     probe_models = _Models({audio: "ok"})
     _run(_service(
         _Telegram({"file-1": _download(audio)}), _Repository(), _GeminiFactory(probe_models),
@@ -426,7 +506,7 @@ def test_inline_or_files_api_uses_serialized_wire_body_at_limit_boundaries():
     body_size = len(_serialized_request(probe_models.calls[0]))
     body = _wire_request(probe_models.calls[0])
     probe_part = _wire_parts(body["contents"])[0]
-    assert probe_part["inlineData"]["data"] == base64.b64encode(audio).decode()
+    assert probe_part["inlineData"]["data"] == base64.urlsafe_b64encode(audio).decode()
     assert probe_part["inlineData"]["mimeType"] == "audio/ogg"
     assert body["generationConfig"]["audioTranscriptionConfig"]["mode"] == "VERBATIM"
 
@@ -445,7 +525,7 @@ def test_inline_or_files_api_uses_serialized_wire_body_at_limit_boundaries():
         part = _wire_parts(request["contents"])[0]
         if expects_inline:
             assert "inlineData" in part
-            assert part["inlineData"]["data"] == base64.b64encode(audio).decode()
+            assert part["inlineData"]["data"] == base64.urlsafe_b64encode(audio).decode()
             assert files.uploaded == []
         else:
             assert "fileData" in part
@@ -529,24 +609,24 @@ def test_audio_boundary_logs_exclude_tokens_urls_audio_and_transcript(caplog):
 
     traces = caplog.text
     for secret in (
-        BOT_TOKEN, TEMP_URL, AUDIO_BYTES.decode(),
-        base64.b64encode(AUDIO_BYTES).decode(), transcript_secret,
+        BOT_TOKEN, TEMP_URL, repr(AUDIO_BYTES),
+        base64.b64encode(AUDIO_BYTES).decode(),
+        base64.urlsafe_b64encode(AUDIO_BYTES).decode(), transcript_secret,
     ):
         assert secret not in traces
 
 
 @pytest.mark.parametrize(
-    ("audio", "expected"),
+    ("language", "expected"),
     [
-        (b"english", "English transcript: hello"),
-        (b"mixed", "\u0422\u0430\u043a, I, I mean\u2014\u043d\u0443, we should check, check the draft."),
-        (b"russian", "Russian transcript: \u043f\u0440\u0438\u0432\u0435\u0442"),
+        (language, f"{text}  {text}\n")
+        for language, text in TRANSCRIPTIONS.items()
     ],
 )
-def test_transcript_text_is_passed_through_unchanged(audio, expected):
+def test_transcript_text_is_passed_through_unchanged(language, expected):
     """Synthetic text round-trips unchanged; this does not test provider quality."""
-    models = _Models({audio: expected})
-    telegram = _Telegram({"file-1": _download(audio)})
+    models = _Models({OGG_OPUS: expected})
+    telegram = _Telegram({"file-1": _download(OGG_OPUS)})
     repository = _Repository()
     analyzed = []
     service = _service(telegram, repository, _GeminiFactory(models))
@@ -561,20 +641,178 @@ def test_transcript_text_is_passed_through_unchanged(audio, expected):
 
 @pytest.mark.parametrize(
     "mime_type",
-    ["audio/aiff", "audio/aac", "audio/opus", "audio/l16", "audio/alaw", "audio/mulaw"],
+    ["audio/aiff", "audio/aac", "audio/opus"],
 )
 def test_alternate_gemini_supported_mime_types_are_accepted(mime_type):
-    models = _Models({AUDIO_BYTES: "ok"})
-    telegram = _Telegram({"file-1": _download(mime_type=mime_type)})
+    audio = AUDIO_SAMPLES[mime_type]
+    models = _Models({audio: "ok"})
+    telegram = _Telegram({"file-1": _download(audio, mime_type=mime_type)})
     _run(_service(telegram, _Repository(), _GeminiFactory(models)).process_messages(
         [_message(1)], draft_id="draft-mime", analyze=lambda rows: rows,
     ))
     assert len(models.calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("mime_type", "source", "rate", "channels", "samples"),
+    [
+        ("audio/l16; rate=8000; channels=1", b"\x00\x01\xff\xfe", 8000, 1, (1, -2)),
+        ("audio/l16; rate=16000; channels=2",
+         b"\x00\x01\xff\xfe\x7f\xff\x80\x00", 16000, 2, (1, -2, 32767, -32768)),
+        ("audio/l16; rate=24000; channels=3",
+         b"\x00\x01\xff\xfe\x7f\xff\x80\x00\x00\x00\x04\xd2",
+         24000, 3, (1, -2, 32767, -32768, 0, 1234)),
+        ("audio/alaw", bytes([0xD5, 0x55, 0xAA, 0x2A]), 8000, 1,
+         (8, -8, 32256, -32256)),
+        ("audio/mulaw", bytes([0xFF, 0x80, 0x00, 0x7E]), 8000, 1,
+         (0, 32124, -32124, -8)),
+    ],
+)
+def test_raw_audio_is_prepared_as_identical_pcm_wav_in_inline_and_files(
+    mime_type, source, rate, channels, samples,
+):
+    received = []
+    expected_format = 1 if channels <= 2 else 0xFFFE
+    expected_pcm = (rate, channels, expected_format, len(samples) // channels, samples)
+    for mode, limit in (("inline", INLINE_REQUEST_LIMIT_BYTES), ("files", 1)):
+        models = _CaptureModels()
+        files = _Files()
+        download_mime_type = "application/octet-stream" if mime_type == "audio/alaw" else mime_type
+        telegram = _Telegram({"file-1": _download(source, mime_type=download_mime_type)})
+        service = _service(
+            telegram, _Repository(), _GeminiFactory(models, files),
+            max_audio_bytes=len(source),
+            inline_request_limit_bytes=limit,
+        )
+        _run(service.process_messages(
+            [_message(1, audio_mime_type=mime_type)],
+            draft_id=f"draft-raw-{mode}", analyze=lambda rows: rows,
+        ))
+
+        actual_payload, actual_mime = _provider_audio_payload(models.calls[0], files)
+        received.append((actual_payload, actual_mime))
+        assert _read_pcm_wav(actual_payload) == expected_pcm
+        assert actual_mime == "audio/wav"
+        assert len(models.calls) == 1
+        assert bool(files.uploaded) is (mode == "files")
+        if mode == "files":
+            assert files.uploaded[0][0] == actual_payload
+            assert files.uploaded[0][1] == "audio/wav"
+
+    assert received[0] == received[1]
+
+
+@pytest.mark.parametrize("mode", ["inline", "files"])
+def test_valid_ogg_is_passed_to_gemini_byte_for_byte_in_both_modes(mode):
+    files = _Files()
+    models = _Models({OGG_OPUS: "ok"})
+    service = _service(
+        _Telegram({"file-1": _download(OGG_OPUS, mime_type="application/octet-stream")}),
+        _Repository(), _GeminiFactory(models, files),
+        inline_request_limit_bytes=(10_000 if mode == "inline" else 1),
+    )
+    _run(service.process_messages(
+        [_message(1)], draft_id=f"draft-ogg-{mode}", analyze=lambda rows: rows,
+    ))
+    payload, mime = _provider_audio_payload(models.calls[0], files)
+    assert payload == OGG_OPUS
+    assert mime == "audio/ogg"
+    assert bool(files.uploaded) is (mode == "files")
+    if files.uploaded:
+        assert files.uploaded[0][0] == OGG_OPUS
+        assert files.uploaded[0][1] == "audio/ogg"
+
+
+@pytest.mark.parametrize("mime_type", ["audio/ogg", "application/octet-stream", ""])
+def test_valid_small_ogg_is_recognized_once_without_relying_on_download_mime(mime_type):
+    models = _Models({OGG_OPUS: "verbatim"})
+    _run(_service(
+        _Telegram({"file-1": _download(OGG_OPUS, mime_type=mime_type)}),
+        _Repository(), _GeminiFactory(models),
+    ).process_messages([
+        _message(1, audio_mime_type="audio/ogg"),
+    ], draft_id="draft-small-ogg", analyze=lambda rows: rows))
+    assert len(models.calls) == 1
+
+
+def test_prepared_wav_selects_inline_or_files_at_eighteen_mib_serialized_boundary():
+    probe_source = bytes([0xD5, 0x55, 0xAA, 0x2A])
+    probe_models = _CaptureModels()
+    probe_files = _Files()
+    _run(_service(
+        _Telegram({"file-1": _download(probe_source, mime_type="audio/alaw")}),
+        _Repository(), _GeminiFactory(probe_models, probe_files),
+        max_audio_bytes=len(probe_source),
+    ).process_messages([
+        _message(1, audio_mime_type="audio/alaw"),
+    ], draft_id="draft-inline-size-probe", analyze=lambda rows: rows))
+    probe_payload, probe_mime = _provider_audio_payload(probe_models.calls[0], probe_files)
+    assert probe_mime == "audio/wav"
+    probe_wav = _read_pcm_wav(probe_payload, include_samples=False)
+    assert probe_wav[:3] == (8000, 1, 1)
+    wire_overhead = len(_serialized_request(probe_models.calls[0])) - _base64_wire_size(len(probe_payload))
+    wav_header_size = len(probe_payload) - probe_wav[3] * 2
+
+    def request_size_for_source(source_size):
+        wav_size = wav_header_size + 2 * source_size
+        return wire_overhead + _base64_wire_size(wav_size)
+
+    low, high = 0, MAX_AUDIO_BYTES
+    while low < high:
+        middle = (low + high + 1) // 2
+        if request_size_for_source(middle) <= INLINE_REQUEST_LIMIT_BYTES:
+            low = middle
+        else:
+            high = middle - 1
+    assert request_size_for_source(low) <= INLINE_REQUEST_LIMIT_BYTES
+    assert request_size_for_source(low + 1) > INLINE_REQUEST_LIMIT_BYTES
+
+    for mode, source_size in (("inline", low), ("files", low + 1)):
+        source = size_boundary_sample(source_size)
+        files = _Files()
+        models = _CaptureModels()
+        _run(_service(
+            _Telegram({"file-1": _download(source, mime_type="audio/alaw")}),
+            _Repository(), _GeminiFactory(models, files), max_audio_bytes=len(source),
+        ).process_messages([
+            _message(1, audio_mime_type="audio/alaw"),
+        ], draft_id=f"draft-size-boundary-{mode}", analyze=lambda rows: rows))
+        payload, mime = _provider_audio_payload(models.calls[0], files)
+        assert mime == "audio/wav"
+        prepared = _read_pcm_wav(payload, include_samples=False)
+        assert prepared[:3] == (8000, 1, 1)
+        assert prepared[3] == source_size
+        assert bool(files.uploaded) is (mode == "files")
+        if mode == "inline":
+            actual_inline_body_size = len(_serialized_request(models.calls[0]))
+            assert actual_inline_body_size <= INLINE_REQUEST_LIMIT_BYTES
+            assert actual_inline_body_size == wire_overhead + _base64_wire_size(len(payload))
+        else:
+            hypothetical_inline_size = wire_overhead + _base64_wire_size(len(payload))
+            assert hypothetical_inline_size > INLINE_REQUEST_LIMIT_BYTES
+            assert files.uploaded[0][0] == payload
+
+
+@pytest.mark.parametrize("invalid_audio", [
+    b"<html>not audio</html>", b"{\"error\":true}", b"OggS\x00\x00\x00garbage",
+    OGG_CORRUPT, OGG_UNSUPPORTED_STREAM,
+])
+def test_invalid_or_unsupported_audio_never_calls_gemini(invalid_audio):
+    models = _CaptureModels()
+    telegram = _Telegram({"file-1": _download(invalid_audio, mime_type="audio/ogg")})
+    factory = _GeminiFactory(models)
+    with pytest.raises(ValueError):
+        _run(_service(telegram, _Repository(), factory).process_messages(
+            [_message(1)], draft_id="draft-invalid-media", analyze=lambda rows: rows,
+        ))
+    assert models.calls == []
+    assert factory.files.uploaded == []
+    assert telegram.requested == ["file-1"]
+
+
 def test_default_audio_size_limit_matches_telegram_download_ceiling():
-    too_large = b"x" * (20 * 1024 * 1024 + 1)
-    telegram = _Telegram({"file-1": _download(too_large)})
+    too_large = size_boundary_sample(MAX_AUDIO_BYTES + 1)
+    telegram = _Telegram({"file-1": _download(too_large, mime_type="audio/alaw", size=None)})
     models = _Models()
     with pytest.raises(ValueError, match="size"):
         _run(_service(telegram, _Repository(), _GeminiFactory(models)).process_messages(

@@ -9,12 +9,29 @@ import pytest
 
 from services.connectors.telegram.client import TelegramAPIError, TelegramClient
 from services.connectors.telegram.formatting import rich_markdown_safe_chunk_indices
+from tests.fixtures.telegram_audio_media import (
+    BOUNDARY_SAMPLE_MIME_TYPE, MAX_AUDIO_BYTES, OGG_OPUS, size_boundary_sample,
+)
 
 
 pytestmark = pytest.mark.offline
 
 TOKEN = "synthetic-secret-token"
 API = "https://api.telegram.org"
+
+
+class _CountingChunks(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.read_count = 0
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.read_count += 1
+            yield chunk
+
+    async def aclose(self):
+        return None
 
 
 def _client(handler, *, timeout=30):
@@ -267,7 +284,7 @@ def test_download_uses_only_validated_get_file_path_and_returns_memory_payload()
         requests.append(request)
         if request.url.path.startswith("/bot"):
             return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
-        return httpx.Response(200, content=b"audio", headers={"content-type": "audio/ogg; charset=binary"})
+        return httpx.Response(200, content=OGG_OPUS, headers={"content-type": "audio/ogg; charset=binary"})
 
     async def run():
         client, http = _client(handler)
@@ -279,7 +296,9 @@ def test_download_uses_only_validated_get_file_path_and_returns_memory_payload()
             await http.aclose()
 
     result = asyncio.run(run())
-    assert result == {"data": b"audio", "mime_type": "audio/ogg", "size": 5}
+    assert {key: result[key] for key in ("data", "mime_type", "size")} == {
+        "data": OGG_OPUS, "mime_type": "audio/ogg", "size": len(OGG_OPUS),
+    }
     assert len(requests) == 2
     assert requests[0].url.path.endswith("/getFile")
     assert requests[1].url.path == f"/file/bot{TOKEN}/voice/clip.ogg"
@@ -297,7 +316,7 @@ def test_download_audio_checks_call_local_guard_around_get_file(use_async_guard,
         requests.append(request)
         if request.method == "POST":
             return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
-        return httpx.Response(200, content=b"audio", headers={"content-type": "audio/ogg"})
+        return httpx.Response(200, content=OGG_OPUS, headers={"content-type": "audio/ogg"})
 
     async def run():
         client, http = _client(handler)
@@ -320,6 +339,79 @@ def test_download_audio_checks_call_local_guard_around_get_file(use_async_guard,
     asyncio.run(run())
     assert len(requests) == (0 if stop_at == "before_get_file" else 1)
     assert checks == ([0] if stop_at == "before_get_file" else [0, 1])
+
+
+def test_download_audio_rejects_declared_oversize_before_fetching_file_bytes():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "ok": True,
+            "result": {"file_path": "voice/large.ogg", "file_size": MAX_AUDIO_BYTES + 1},
+        })
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    with pytest.raises(TelegramAPIError):
+        asyncio.run(run())
+    assert [request.url.path.rsplit("/", 1)[-1] for request in requests] == ["getFile"]
+
+
+def test_download_audio_accepts_exactly_twenty_mib():
+    data = size_boundary_sample(MAX_AUDIO_BYTES)
+
+    def handler(request):
+        if request.url.path.startswith("/bot"):
+            return httpx.Response(200, json={"ok": True, "result": {
+                "file_path": "voice/max.ogg", "file_size": MAX_AUDIO_BYTES,
+            }})
+        return httpx.Response(200, content=data, headers={"content-type": BOUNDARY_SAMPLE_MIME_TYPE})
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            return await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    result = asyncio.run(run())
+    assert len(result["data"]) == MAX_AUDIO_BYTES
+    assert result["size"] == MAX_AUDIO_BYTES
+
+
+@pytest.mark.parametrize("header", ["", str(MAX_AUDIO_BYTES + 1)])
+def test_download_audio_stops_at_first_byte_over_limit(header):
+    requests = []
+    stream = _CountingChunks([b"a" * MAX_AUDIO_BYTES, b"b", b"must-not-be-read"])
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path.startswith("/bot"):
+            return httpx.Response(200, json={
+                "ok": True, "result": {"file_path": "voice/chunked.ogg"},
+            })
+        headers = {"content-type": "audio/ogg"}
+        if header:
+            headers["content-length"] = header
+        return httpx.Response(200, headers=headers, stream=stream)
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    with pytest.raises(TelegramAPIError):
+        asyncio.run(run())
+    assert len(requests) == 2
+    assert stream.read_count == (0 if header else 2)
 
 
 @pytest.mark.parametrize("path", ["../secret", "/foreign/path", "https://evil.test/file", "a%2f..%2fsecret", "a\\b"])
