@@ -496,6 +496,8 @@ class TelegramSourceMessage:
     # These fields are omitted from persistence when absent on legacy records.
     original_order_key: int | None = None
     telegram_sent_at: datetime | None = None
+    # Appended for positional-constructor compatibility with older callers.
+    audio_file_extension: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -25,7 +25,7 @@ _SUPPORTED = {
     "audio/webm", "audio/mulaw",
 }
 _L16_RATES = {8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000}
-_MAX_INSPECT_BYTES = 20 * 1024 * 1024
+MAX_AUDIO_BYTES = 20 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -78,6 +78,20 @@ def _make_ogg_crc_table() -> tuple[int, ...]:
 
 
 _OGG_CRC_TABLE = _make_ogg_crc_table()
+
+
+def normalize_audio_extension(value: Any) -> str | None:
+    """Extract a short lowercase suffix hint from a Telegram filename or path."""
+    if not isinstance(value, str) or not value or len(value) > 255:
+        return None
+    filename = value.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    parts = filename.rsplit(".", 1)
+    if len(parts) != 2 or not parts[1] or len(parts[1]) > 16:
+        return None
+    suffix = parts[1]
+    if not suffix.isascii() or not suffix.isalnum():
+        return None
+    return "." + suffix.lower()
 
 
 def _crc_ogg(page: bytes) -> int:
@@ -659,7 +673,7 @@ def detect_audio_format(data: bytes, *, source_mime: str | None = None,
     data = bytes(data)
     if not data:
         return _result(error="empty_input")
-    if len(data) > _MAX_INSPECT_BYTES:
+    if len(data) > MAX_AUDIO_BYTES:
         return _result(error="too_large")
     parsed = [_parse_mime(source_mime), _parse_mime(http_mime)]
     explicit_mimes = {mime for mime, _params, _error in parsed if mime not in _GENERIC_MIMES}

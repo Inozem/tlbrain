@@ -13,9 +13,12 @@ from typing import Any
 
 import httpx
 
+from services.connectors.telegram.audio_formats import MAX_AUDIO_BYTES, normalize_audio_extension
+
 
 _API_ORIGIN = "https://api.telegram.org"
 _FILE_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9_.-]+$")
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _NOT_MODIFIED_DESCRIPTIONS = frozenset({
     "bad request: message is not modified",
     ("bad request: message is not modified: specified new message content and reply "
@@ -205,14 +208,82 @@ class TelegramClient:
         """
         await self._check_current(assert_current)
         file = await self.get_file(file_id)
+        if file.file_size is not None and file.file_size > MAX_AUDIO_BYTES:
+            raise TelegramAPIError("size")
         await self._check_current(assert_current)
         url = f"{_API_ORIGIN}/file/bot{self._bot_token}/{file.file_path}"
-        response = await self._request("GET", url)
-        if response.status_code >= 300:
-            raise self._http_error(response)
-        mime_type = response.headers.get("content-type", "application/octet-stream").split(";", 1)[0].strip()
-        data = response.content
-        return {"data": data, "mime_type": mime_type, "size": len(data)}
+        headers = {"Accept-Encoding": "identity"}
+        data = bytearray()
+        response_mime_type = None
+        content_length = None
+        try:
+            async with self._http.stream(
+                "GET", url, timeout=self._timeout, follow_redirects=False, headers=headers,
+            ) as response:
+                if not self._is_api_origin(response.url) or response.history:
+                    raise TelegramAPIError("invalid_response")
+                if response.status_code >= 300:
+                    if response.is_stream_consumed:
+                        error_body = response.content[:_DOWNLOAD_CHUNK_BYTES]
+                    else:
+                        bounded_error = bytearray()
+                        async for chunk in response.aiter_raw(chunk_size=_DOWNLOAD_CHUNK_BYTES):
+                            bounded_error.extend(
+                                chunk[:max(0, _DOWNLOAD_CHUNK_BYTES - len(bounded_error))]
+                            )
+                            if len(bounded_error) >= _DOWNLOAD_CHUNK_BYTES:
+                                break
+                        error_body = bytes(bounded_error)
+                    # The request asks for identity encoding. Rebuild from the
+                    # bounded bytes without provider headers that could trigger
+                    # transparent decompression of an untrusted error body.
+                    safe_response = httpx.Response(
+                        response.status_code,
+                        headers={"content-type": "application/json"},
+                        content=error_body,
+                    )
+                    raise self._http_error(safe_response)
+                content_encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                if content_encoding not in ("", "identity"):
+                    raise TelegramAPIError("invalid_response")
+                raw_content_length = response.headers.get("content-length")
+                if raw_content_length is not None:
+                    if not raw_content_length.isdecimal() or len(raw_content_length) > 20:
+                        raise TelegramAPIError("invalid_response")
+                    content_length = int(raw_content_length)
+                    if content_length > MAX_AUDIO_BYTES:
+                        raise TelegramAPIError("size")
+                if response.is_stream_consumed:
+                    # MockTransport responses may arrive pre-buffered by their producer.
+                    buffered = response.content
+                    if len(buffered) > MAX_AUDIO_BYTES:
+                        raise TelegramAPIError("size")
+                    data.extend(buffered)
+                else:
+                    async for chunk in response.aiter_raw():
+                        if len(data) + len(chunk) > MAX_AUDIO_BYTES:
+                            raise TelegramAPIError("size")
+                        data.extend(chunk)
+                raw_mime = response.headers.get("content-type")
+                response_mime_type = raw_mime.strip() if isinstance(raw_mime, str) else None
+        except TelegramAPIError:
+            raise
+        except httpx.TimeoutException:
+            raise TelegramAPIError("timeout") from None
+        except httpx.HTTPError:
+            raise TelegramAPIError("transport") from None
+        except Exception:
+            # Never expose a transport exception that may contain the bot token URL.
+            raise TelegramAPIError("transport") from None
+        mime_type = (response_mime_type.split(";", 1)[0].strip()
+                     if response_mime_type else "application/octet-stream")
+        return {
+            "data": bytes(data), "mime_type": mime_type, "size": len(data),
+            "response_mime_type": response_mime_type,
+            "extension": normalize_audio_extension(file.file_path),
+            "file_size": file.file_size,
+            "content_length": content_length,
+        }
 
     @staticmethod
     async def _check_current(assert_current: Any) -> None:

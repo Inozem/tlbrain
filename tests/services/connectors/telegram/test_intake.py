@@ -28,6 +28,47 @@ pytestmark = pytest.mark.offline
 NOW = datetime(2026, 10, 22, tzinfo=timezone.utc)
 
 
+@pytest.mark.parametrize(
+    ("file_name", "expected"),
+    [("voice.M4A", ".m4a"), ("clip.ogg", ".ogg"), ("no-suffix", None),
+     ("unsafe.wav?token=1", None), ("../audio.wav", ".wav")],
+)
+def test_normalize_forward_preserves_audio_mime_and_safe_extension(file_name, expected):
+    normalize_forward = importlib.import_module(
+        "services.connectors.telegram.intake"
+    ).normalize_forward
+    normalized = normalize_forward({
+        "message_id": 7,
+        "audio": {"file_id": "file-7", "mime_type": "audio/L16; rate=16000",
+                  "file_name": file_name},
+    })
+
+    assert normalized["audio_mime_type"] == "audio/L16; rate=16000"
+    assert normalized["audio_file_extension"] == expected
+
+
+@pytest.mark.parametrize("file_name", ["voice.L16", None])
+def test_forward_audio_metadata_round_trips_with_optional_extension(firestore_fake, file_name):
+    repository, client = _repository(firestore_fake)
+    update = _forward(71)
+    audio = {"file_id": "audio-file-71", "mime_type": "audio/L16; rate=16000"}
+    if file_name is not None:
+        audio["file_name"] = file_name
+    update["message"]["audio"] = audio
+
+    accepted = _intake(repository, _Publisher()).handle_update(update)
+
+    context_id = _value(accepted, "context_id")
+    source = _read_doc(
+        client,
+        _message_path(context_id, _value(accepted, "draft_id"), _value(accepted, "message_id")),
+    )
+    assert source["audio_mime_type"] == "audio/L16; rate=16000"
+    assert source.get("audio_file_extension") == (".l16" if file_name else None)
+    if file_name is None:
+        assert "audio_file_extension" not in source
+
+
 @pytest.mark.parametrize("command", [
     "save", "Сохрани", "guardar", "please save this", "do not save this",
     '"save"', "Сохрани это!", "保存してください",

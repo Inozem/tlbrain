@@ -34,6 +34,11 @@ class _CountingChunks(httpx.AsyncByteStream):
         return None
 
 
+class _FailingCloseChunks(_CountingChunks):
+    async def aclose(self):
+        raise httpx.ReadError(f"close failed: https://api.telegram.org/file/bot{TOKEN}/secret")
+
+
 def _client(handler, *, timeout=30):
     transport = httpx.MockTransport(handler)
     http = httpx.AsyncClient(transport=transport)
@@ -283,7 +288,9 @@ def test_download_uses_only_validated_get_file_path_and_returns_memory_payload()
     def handler(request):
         requests.append(request)
         if request.url.path.startswith("/bot"):
-            return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
+            return httpx.Response(200, json={
+                "ok": True, "result": {"file_path": "voice/clip.ogg", "file_size": 4},
+            })
         return httpx.Response(200, content=OGG_OPUS, headers={"content-type": "audio/ogg; charset=binary"})
 
     async def run():
@@ -299,11 +306,62 @@ def test_download_uses_only_validated_get_file_path_and_returns_memory_payload()
     assert {key: result[key] for key in ("data", "mime_type", "size")} == {
         "data": OGG_OPUS, "mime_type": "audio/ogg", "size": len(OGG_OPUS),
     }
+    assert result["response_mime_type"] == "audio/ogg; charset=binary"
+    assert result["extension"] == ".ogg"
+    assert result["file_size"] == 4
+    assert result["content_length"] == len(OGG_OPUS)
     assert len(requests) == 2
     assert requests[0].url.path.endswith("/getFile")
     assert requests[1].url.path == f"/file/bot{TOKEN}/voice/clip.ogg"
     assert TOKEN not in repr(result)
     assert "url" not in result and "temporary_url" not in result
+
+
+def test_download_audio_maps_stream_close_failure_without_exposing_url():
+    def handler(request):
+        if request.url.path.startswith("/bot"):
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
+        return httpx.Response(
+            200, stream=_FailingCloseChunks([OGG_OPUS]), headers={"content-type": "audio/ogg"},
+        )
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    with pytest.raises(TelegramAPIError) as caught:
+        asyncio.run(run())
+    assert caught.value.category == "transport"
+    assert TOKEN not in str(caught.value)
+    assert "https://" not in str(caught.value)
+
+
+def test_streamed_429_keeps_bounded_json_retry_after_despite_content_encoding_header():
+    retry_body = b'{"ok":false,"error_code":429,"parameters":{"retry_after":17}}'
+
+    def handler(request):
+        if request.url.path.startswith("/bot"):
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
+        return httpx.Response(
+            429, stream=_CountingChunks([retry_body]), headers={
+                "content-type": "application/json", "content-encoding": "gzip",
+            },
+        )
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    with pytest.raises(TelegramAPIError) as caught:
+        asyncio.run(run())
+    assert caught.value.category == "rate_limited"
+    assert caught.value.retry_after == 17
 
 
 @pytest.mark.parametrize("use_async_guard", [False, True])

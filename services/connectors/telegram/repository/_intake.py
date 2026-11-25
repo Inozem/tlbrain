@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
@@ -937,6 +938,7 @@ def _build_forward_source(
         caption=message.get("caption"), audio_file_id=message.get("audio_file_id"),
         audio_file_unique_id=message.get("audio_file_unique_id"),
         audio_mime_type=message.get("audio_mime_type"),
+        audio_file_extension=message.get("audio_file_extension"),
         audio_file_size=message.get("audio_file_size"),
         transcription_state=transcription_state,
         transcription_text=message.get("transcription_text"),
@@ -1222,11 +1224,17 @@ class _TelegramIntakeMixin:
         for field_name in (
             "reliable_author_key", "display_speaker", "text", "caption", "audio_file_id",
             "audio_file_unique_id", "audio_mime_type", "transcription_text",
+            "audio_file_extension",
             "transcription_ref", "transcription_error",
         ):
             value = message.get(field_name)
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{field_name} must be a string or None")
+        extension = message.get("audio_file_extension")
+        if (extension is not None
+                and (not isinstance(extension, str)
+                     or re.fullmatch(r"\.[A-Za-z0-9]{1,16}", extension) is None)):
+            raise ValueError("audio_file_extension must be a short file suffix or None")
         try:
             transcription_state = TelegramTranscriptionState(
                 message.get("transcription_state", TelegramTranscriptionState.NOT_REQUIRED)

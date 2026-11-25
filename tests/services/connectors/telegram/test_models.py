@@ -119,7 +119,7 @@ def test_source_message_schema_nullable_origin_and_audio_references_only():
         "source_message_id", "source_user_id", "reliable_author_key", "display_speaker",
         "text", "caption", "audio_file_id", "audio_file_unique_id", "audio_mime_type",
         "audio_file_size", "transcription_state", "transcription_text", "transcription_ref",
-        "transcription_error", "original_order_key", "telegram_sent_at",
+        "transcription_error", "original_order_key", "telegram_sent_at", "audio_file_extension",
     )
     assert _field_names(TelegramSourceMessage) == expected
     message = TelegramSourceMessage(
@@ -134,6 +134,7 @@ def test_source_message_schema_nullable_origin_and_audio_references_only():
         audio_file_unique_id="unique-id",
         audio_mime_type="audio/ogg",
         audio_file_size=1234,
+        audio_file_extension=".ogg",
     )
     assert message.intake_sequence == 1
     assert message.source_chat_id is None
@@ -141,6 +142,7 @@ def test_source_message_schema_nullable_origin_and_audio_references_only():
     assert message.reliable_author_key is None
     assert message.audio_file_id == "file-id"
     assert message.audio_file_unique_id == "unique-id"
+    assert message.audio_file_extension == ".ogg"
     assert not hasattr(message, "audio_bytes")
     assert not hasattr(message, "audio_binary")
     assert not hasattr(message, "token_url")

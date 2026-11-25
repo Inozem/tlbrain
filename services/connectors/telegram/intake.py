@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from services.connectors.telegram.commands import parse_command
+from services.connectors.telegram.audio_formats import normalize_audio_extension
 from services.connectors.telegram.contexts import (
     message_topic_name,
     normalize_thread_id,
@@ -99,6 +100,7 @@ def normalize_forward(message: Mapping[str, Any]) -> dict[str, Any]:
         "audio_file_id": audio.get("file_id") if isinstance(audio.get("file_id"), str) else None,
         "audio_file_unique_id": audio.get("file_unique_id") if isinstance(audio.get("file_unique_id"), str) else None,
         "audio_mime_type": audio.get("mime_type") if isinstance(audio.get("mime_type"), str) else None,
+        "audio_file_extension": normalize_audio_extension(audio.get("file_name")),
         "audio_file_size": _integer(audio.get("file_size")),
         "transcription_state": "pending" if audio else "not_required",
     }

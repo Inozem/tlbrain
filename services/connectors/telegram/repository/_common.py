@@ -33,7 +33,7 @@ _IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,480}$")
 _SOURCE_FIELDS = frozenset({
     "message_id", "original_date", "source_chat_id", "source_message_id", "source_user_id",
     "reliable_author_key", "display_speaker", "text", "caption", "audio_file_id",
-    "audio_file_unique_id", "audio_mime_type", "audio_file_size", "transcription_state",
+    "audio_file_unique_id", "audio_mime_type", "audio_file_extension", "audio_file_size", "transcription_state",
     "transcription_text", "transcription_ref", "transcription_error",
 })
 
@@ -394,6 +394,8 @@ def _source_data(message: TelegramSourceMessage) -> dict[str, Any]:
         data.pop("original_order_key", None)
     if data.get("telegram_sent_at") is None:
         data.pop("telegram_sent_at", None)
+    if data.get("audio_file_extension") is None:
+        data.pop("audio_file_extension", None)
     data["transcription_state"] = message.transcription_state.value
     return data
 
