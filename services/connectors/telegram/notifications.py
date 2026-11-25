@@ -16,6 +16,7 @@ from uuid import uuid4
 from google.api_core.exceptions import Aborted
 
 from services.connectors.telegram.client import TelegramAPIError
+from services.connectors.telegram.audio_preview import FALLBACK_PREFIX_ALLOWANCE
 from services.connectors.telegram.formatting import delivery_presentation
 from services.connectors.telegram.notification_diagnostics import (
     log_missing_message_id,
@@ -148,7 +149,10 @@ class TelegramNotificationPublisher:
         self.client = client
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
-    async def publish(self, notification_id: str, *, _refresh_receipt: bool = True) -> str:
+    async def publish(
+        self, notification_id: str, *, _refresh_receipt: bool = True,
+        _retry_action_id: str | None = None,
+    ) -> str:
         """Deliver one notification attempt and return its durable disposition."""
         now = self.clock()
         attempt_id = "tgnotify-" + uuid4().hex
@@ -156,11 +160,14 @@ class TelegramNotificationPublisher:
             refreshed = await self._refresh_receipt_cards(notification_id, attempt_id, now)
             if refreshed is not None:
                 return refreshed
+        reserve_kwargs = {"attempt_id": attempt_id, "now": now}
+        if _retry_action_id is not None:
+            reserve_kwargs["retry_action_id"] = _retry_action_id
         reservation = await storage_call(
             _offload_repository_call, self.repository.reserve_notification_attempt,
             notification_id, diagnostic_notification_id=notification_id,
             diagnostic_attempt_id=attempt_id, phase="reservation",
-            attempt_id=attempt_id, now=now,
+            **reserve_kwargs,
         )
         if reservation is None:
             return "not_found"
@@ -168,10 +175,37 @@ class TelegramNotificationPublisher:
             state = reservation.get("state")
             if state == "delivered" and reservation.get("presentation_id") is not None:
                 return await self._publish_presentation_delivery(reservation)
-            return state if state in {"delivered", "failed", "delivery_unknown", "superseded"} else "busy"
+            return state if state in {
+                "delivered", "failed", "delivery_unknown", "superseded",
+                "stale_retry_action",
+            } else "busy"
 
         delivery = await self._deliver_attempt(notification_id, attempt_id, reservation)
-        return await self._settle_attempt(notification_id, attempt_id, delivery, reservation)
+        disposition = await self._settle_attempt(notification_id, attempt_id, delivery, reservation)
+        if (reservation.get("preview_part") is True
+                and delivery.outcome == "reply_target_missing"
+                and disposition in {"retry", "pending"}):
+            # The missing native Reply is positive evidence the target is gone.
+            # Reserve another send in this same bounded round; the ledger now
+            # directs that send to the immutable fallback body without Reply.
+            return await self.publish(
+                notification_id, _refresh_receipt=False,
+                _retry_action_id=_retry_action_id,
+            )
+        return disposition
+
+    async def publish_audio_preview_part(
+        self, notification_id: str, *, retry_action_id: str | None = None,
+    ) -> str:
+        """Publish one stable transcript part, optionally under a reserved action.
+
+        A retry ID is authority only when the repository has a matching server
+        reservation for this exact notification and action.
+        """
+        return await self.publish(
+            notification_id, _refresh_receipt=False,
+            _retry_action_id=retry_action_id,
+        )
 
     async def _refresh_receipt_cards(
         self, notification_id: str, attempt_id: str, now: datetime,
@@ -207,6 +241,14 @@ class TelegramNotificationPublisher:
         chat_id = reservation["chat_id"]
         thread_id = reservation.get("thread_id")
         body = reservation["body"]
+        preview_part = reservation.get("preview_part") is True
+        fallback = preview_part and reservation.get("preview_fallback") is True
+        if fallback:
+            prefix = reservation.get("preview_fallback_prefix")
+            if (not isinstance(prefix, str)
+                    or len(prefix) + 2 > FALLBACK_PREFIX_ALLOWANCE):
+                raise ValueError("preview fallback prefix is invalid")
+            body = f"{prefix}\n\n{body}"
         retry_after = None
         try:
             presentation = delivery_presentation(
@@ -215,6 +257,13 @@ class TelegramNotificationPublisher:
             )
             if reservation["is_send"]:
                 kwargs = {"message_thread_id": thread_id}
+                if preview_part and not fallback:
+                    reply_id = reservation.get("preview_reply_to_message_id")
+                    if type(reply_id) is not int or reply_id < 1:
+                        raise ValueError("preview reply target is invalid")
+                    kwargs["reply_to_message_id"] = reply_id
+                if preview_part and presentation is not None:
+                    raise ValueError("audio preview replies must use plain text")
                 if reservation.get("reply_markup") is not None:
                     kwargs["reply_markup"] = reservation["reply_markup"]
                 if presentation == "rich_markdown":
@@ -242,6 +291,8 @@ class TelegramNotificationPublisher:
         except TelegramAPIError as exc:
             if exc.category == "not_modified" and not reservation["is_send"]:
                 outcome = "edited"
+            elif exc.category == "reply_target_missing" and preview_part and not fallback:
+                outcome = "reply_target_missing"
             elif exc.category == "not_modified":
                 outcome = "rejected"
             elif exc.category == "rate_limited":
@@ -283,6 +334,8 @@ class TelegramNotificationPublisher:
             "outcome": delivery.outcome, "message_id": delivery.message_id,
             "now": self.clock(), "retry_after": delivery.retry_after,
         }
+        if reservation.get("preview_retry_action_id") is not None:
+            settlement_kwargs["retry_action_id"] = reservation["preview_retry_action_id"]
         if reservation.get("clarification_binding") is not None:
             settlement_kwargs["clarification_binding"] = reservation["clarification_binding"]
         try:

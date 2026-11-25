@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 
 import httpx
 import pytest
@@ -45,6 +46,32 @@ def _client(handler, *, timeout=30):
     return TelegramClient(TOKEN, http_client=http, timeout=timeout), http
 
 
+def _run_local(awaitable):
+    if __import__("os").name != "nt":
+        return asyncio.run(awaitable)
+    old_pair = socket.socketpair
+    pairs = []
+
+    def datagram_pair(*_args, **_kwargs):
+        reader = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        writer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        reader.bind(("127.0.0.1", 0))
+        writer.bind(("127.0.0.1", 0))
+        writer.connect(reader.getsockname())
+        reader.connect(writer.getsockname())
+        pairs.append((reader, writer))
+        return reader, writer
+
+    socket.socketpair = datagram_pair
+    try:
+        return asyncio.run(awaitable, loop_factory=asyncio.SelectorEventLoop)
+    finally:
+        socket.socketpair = old_pair
+        for reader, writer in pairs:
+            reader.close()
+            writer.close()
+
+
 def test_send_edit_and_get_file_use_fixed_origin_and_single_http_attempts():
     requests = []
 
@@ -78,6 +105,102 @@ def test_send_edit_and_get_file_use_fixed_origin_and_single_http_attempts():
     assert all(request.url.scheme == "https" and request.url.host == "api.telegram.org" for request in requests)
     assert all(TOKEN in request.url.path for request in requests)
     assert requests[0].content == b'{"chat_id":10,"text":"hello","message_thread_id":7}'
+
+
+def test_native_reply_uses_confirmed_target_and_rejects_only_exact_missing_target():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 12}})
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.send_message(10, "transcript", reply_to_message_id=126)
+        finally:
+            await http.aclose()
+
+    _run_local(run())
+    assert requests[0].content == (
+        b'{"chat_id":10,"text":"transcript","reply_parameters":'
+        b'{"message_id":126,"allow_sending_without_reply":false}}'
+    )
+
+    for description in (
+        "Bad Request: replied message not found",
+        "Bad Request: message to be replied not found",
+    ):
+        def missing_handler(request, description=description):
+            return httpx.Response(200, json={
+                "ok": False, "error_code": 400, "description": description,
+            })
+
+        async def missing():
+            client, http = _client(missing_handler)
+            try:
+                with pytest.raises(TelegramAPIError) as caught:
+                    await client.send_message(10, "transcript", reply_to_message_id=126)
+                assert caught.value.category == "reply_target_missing"
+            finally:
+                await http.aclose()
+
+        _run_local(missing())
+
+
+def test_reply_target_missing_classifier_does_not_match_other_errors_or_non_reply_sends():
+    def handler(request):
+        return httpx.Response(400, json={
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: message to be replied not found: additional detail",
+        })
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            with pytest.raises(TelegramAPIError) as caught:
+                await client.send_message(10, "plain")
+            assert caught.value.category == "provider_error"
+            with pytest.raises(TelegramAPIError) as caught:
+                await client.send_message(10, "reply", reply_to_message_id=126)
+            assert caught.value.category == "provider_error"
+        finally:
+            await http.aclose()
+
+    _run_local(run())
+
+
+def test_missing_reply_requires_exact_http_400_error_envelope_without_retry_after():
+    def missing_handler(request):
+        return httpx.Response(400, json={
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: message to be replied not found",
+        })
+
+    def rate_limited_handler(request):
+        return httpx.Response(400, json={
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: message to be replied not found",
+            "parameters": {"retry_after": 4},
+        })
+
+    async def run():
+        client, http = _client(missing_handler)
+        try:
+            with pytest.raises(TelegramAPIError) as caught:
+                await client.send_message(10, "reply", reply_to_message_id=126)
+            assert caught.value.category == "reply_target_missing"
+        finally:
+            await http.aclose()
+        client, http = _client(rate_limited_handler)
+        try:
+            with pytest.raises(TelegramAPIError) as caught:
+                await client.send_message(10, "reply", reply_to_message_id=126)
+            assert caught.value.category == "rate_limited"
+        finally:
+            await http.aclose()
+
+    _run_local(run())
 
 
 def test_rich_send_and_edit_use_native_payload_without_parse_mode():

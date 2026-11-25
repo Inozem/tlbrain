@@ -24,6 +24,10 @@ _NOT_MODIFIED_DESCRIPTIONS = frozenset({
     ("bad request: message is not modified: specified new message content and reply "
      "markup are exactly the same as a current content and reply markup of the message"),
 })
+_MISSING_REPLY_DESCRIPTIONS = frozenset({
+    "bad request: replied message not found",
+    "bad request: message to be replied not found",
+})
 
 
 class TelegramAPIError(Exception):
@@ -74,12 +78,13 @@ class TelegramClient:
         parse_mode: str | None = None,
         reply_markup: dict[str, Any] | None = None,
         presentation: str | None = None,
+        reply_to_message_id: int | None = None,
     ) -> dict[str, Any]:
         if presentation not in (None, "rich_markdown"):
             raise ValueError("presentation is invalid")
         if presentation == "rich_markdown":
-            if parse_mode is not None or reply_markup is not None:
-                raise ValueError("rich sends do not support parse_mode or reply_markup")
+            if parse_mode is not None or reply_markup is not None or reply_to_message_id is not None:
+                raise ValueError("rich sends do not support parse_mode, reply_markup, or replies")
             payload: dict[str, Any] = {
                 "chat_id": chat_id, "rich_message": {"markdown": text},
             }
@@ -93,6 +98,13 @@ class TelegramClient:
             payload["parse_mode"] = parse_mode
         if presentation is None and reply_markup is not None:
             payload["reply_markup"] = reply_markup
+        if reply_to_message_id is not None:
+            if type(reply_to_message_id) is not int or reply_to_message_id < 1:
+                raise ValueError("reply_to_message_id must be a positive integer")
+            payload["reply_parameters"] = {
+                "message_id": reply_to_message_id,
+                "allow_sending_without_reply": False,
+            }
         return await self._call(method, payload)
 
     async def answer_callback_query(
@@ -303,6 +315,8 @@ class TelegramClient:
         if response.status_code >= 300:
             if self._is_not_modified_response(method, response):
                 raise TelegramAPIError("not_modified")
+            if self._is_missing_reply_response(method, payload, response):
+                raise TelegramAPIError("reply_target_missing")
             raise self._http_error(response)
         try:
             envelope = response.json()
@@ -312,6 +326,11 @@ class TelegramClient:
             raise TelegramAPIError("invalid_response")
         if envelope.get("ok") is not True:
             description = envelope.get("description")
+            if (method == "sendMessage" and "reply_parameters" in payload
+                    and envelope.get("ok") is False and envelope.get("error_code") == 400
+                    and self._retry_after(envelope) is None
+                    and self._is_missing_reply_description(description)):
+                raise TelegramAPIError("reply_target_missing")
             if (method == "editMessageText" and envelope.get("error_code") == 400
                     and self._is_not_modified_description(description)):
                 raise TelegramAPIError("not_modified")
@@ -351,6 +370,28 @@ class TelegramClient:
         """Match exact known Telegram no-op descriptions without loose substrings."""
         return (isinstance(description, str)
                 and description.casefold().strip() in _NOT_MODIFIED_DESCRIPTIONS)
+
+    @staticmethod
+    def _is_missing_reply_description(description: Any) -> bool:
+        """Match only Telegram's exact definitive missing-reply descriptions."""
+        return (isinstance(description, str)
+                and description.casefold().strip() in _MISSING_REPLY_DESCRIPTIONS)
+
+    @classmethod
+    def _is_missing_reply_response(
+        cls, method: str, payload: dict[str, Any], response: httpx.Response,
+    ) -> bool:
+        if (method != "sendMessage" or "reply_parameters" not in payload
+                or response.status_code != 400):
+            return False
+        try:
+            envelope = response.json()
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return (isinstance(envelope, dict) and envelope.get("ok") is False
+                and envelope.get("error_code") == 400
+                and cls._retry_after(envelope) is None
+                and cls._is_missing_reply_description(envelope.get("description")))
 
     async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         """Perform one bounded request without retries or redirect following."""
