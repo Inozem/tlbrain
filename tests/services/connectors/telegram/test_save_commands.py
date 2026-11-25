@@ -391,3 +391,210 @@ def test_matching_legacy_seal_binds_missing_route_without_rewriting_progress(fir
     assert operation["route_result"] == {"kind": "save", "target_draft_id": draft_id}
     assert operation["target_doc_id"] == "existing-doc"
     assert context_ref.get().to_dict()["pending_save_operation_id"] == lease.operation_id
+
+
+@pytest.mark.offline
+def test_early_freeform_save_remains_no_save_after_preview_finishes(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """Late routing cannot turn a pre-preview Save command into a delayed save."""
+    from core.integrations.firestore.operation_queue import claim_head, complete_head
+    from services.connectors.telegram.commands import parse_command
+    from tests.services.connectors.telegram.test_audio_preview import (
+        _PreviewSystem, _accepted_draft, _assert_no_pre_save_analysis,
+        _forward, _queue_transcript,
+    )
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    app = system.add_worker_app()
+    assert system.webhook(app, _forward(
+        801, 1801, kind="audio", file_id="audio-801",
+    )).status_code == 200
+    context_id, draft_id = _accepted_draft(system, [801])
+    system.drain_deliveries()
+
+    early = system.repository.accept_command(
+        1802, chat_id=77, user_id=7, thread_id=5,
+        command=parse_command("save"), now=system.clock(),
+    )
+    context_ref = system.db.collection("telegram_sessions").document(context_id)
+
+    _queue_transcript(sdk_fakes, "early save must not be deferred")
+    assert system.dispatch_source(801, app).status_code == 200
+    from tests.services.connectors.telegram.test_notifications import _drive_preview_deliveries
+    _drive_preview_deliveries(system, app)
+    from tests.services.connectors.telegram.test_audio_preview import _assert_transcript
+    assert _assert_transcript(system.repository, context_id, draft_id, 801) == (
+        "early save must not be deferred"
+    )
+    assert [payload["text"] for payload in system.replies_to(801)] == [
+        "early save must not be deferred",
+    ]
+
+    ready_card = system.latest_card(context_id)
+    assert ready_card is not None
+    assert ready_card["reply_markup"]["inline_keyboard"][0][0]["text"] == "Save"
+    early_lease = claim_head(system.db, context_ref, owner="early-save-router", now=system.clock())
+    assert early_lease is not None and early_lease.operation_id == early.operation_id
+
+    # Route the exact command accepted before the transcript receipt. Its
+    # original intake snapshot must keep the no-save outcome after preview.
+    assert system.repository.confirm_save_command(
+        context_id, early.operation_id, owner=early_lease.owner,
+        fence=early_lease.fence, now=system.clock(),
+    ) is False
+    draft_ref = context_ref.collection("drafts").document(draft_id)
+    assert list(draft_ref.collection("save_manifests").stream()) == []
+    assert draft_ref.get().to_dict().get("state") == "collecting"
+    assert system.repository.get_context(context_id).get("pending_save_operation_id") is None
+    _assert_no_pre_save_analysis(system, expected_audio_calls=1)
+
+    assert complete_head(
+        system.db, context_ref, operation_id=early.operation_id,
+        owner=early_lease.owner, fence=early_lease.fence, now=system.clock(),
+    ) is True
+    fresh = system.repository.accept_command(
+        1803, chat_id=77, user_id=7, thread_id=5,
+        command=parse_command("save"), now=system.clock(),
+    )
+    fresh_lease = claim_head(
+        system.db, context_ref, owner="fresh-save-router", now=system.clock(),
+    )
+    assert fresh_lease is not None and fresh_lease.operation_id == fresh.operation_id
+    assert system.repository.confirm_save_command(
+        context_id, fresh.operation_id, owner=fresh_lease.owner,
+        fence=fresh_lease.fence, now=system.clock(),
+    ) is True
+    assert draft_ref.get().to_dict().get("state") == "processing"
+    assert list(draft_ref.collection("save_manifests").stream())
+
+
+@pytest.mark.offline
+def test_preview_late_audio_rejects_old_save_action_and_keeps_one_current_control(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    from tests.services.connectors.telegram.test_audio_preview import (
+        _PreviewSystem, _accepted_draft, _forward, _queue_transcript,
+    )
+    from tests.services.connectors.telegram.test_notifications import _drive_preview_deliveries
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    app = system.add_worker_app()
+    assert system.webhook(app, _forward(
+        903, 1903, kind="audio", file_id="audio-C", date=1_793_200_000,
+    )).status_code == 200
+    context_id, draft_id = _accepted_draft(system, [903])
+    system.drain_deliveries()
+    _queue_transcript(sdk_fakes, "C transcript")
+    assert system.dispatch_source(903, app).status_code == 200
+    _drive_preview_deliveries(system, app)
+
+    old_card = system.latest_card(context_id)
+    assert old_card is not None
+    assert old_card["reply_markup"]["inline_keyboard"][0][0]["text"] == "Save"
+    old_token = old_card["receipt_control_token"]
+    old_card_message_id = old_card["message_id"]
+
+    assert system.webhook(app, _forward(
+        902, 1902, kind="audio", file_id="audio-B", date=1_793_200_000,
+    )).status_code == 200
+    assert _accepted_draft(system, [902, 903]) == (context_id, draft_id)
+    system.drain_deliveries()
+    waiting = system.latest_card(context_id)
+    assert waiting is not None
+    assert waiting.get("receipt_control_token") is None
+    assert "Save" not in repr(waiting.get("reply_markup"))
+
+    stale = {
+        "update_id": 2901,
+        "callback_query": {
+            "id": "old-preview-save", "from": {"id": 7},
+            "message": {
+                "message_id": old_card_message_id, "date": 1_793_000_000,
+                "chat": {"id": 77, "type": "private"}, "message_thread_id": 5,
+            },
+            "chat_instance": "private-77", "data": f"s:{old_token}",
+        },
+    }
+    assert system.webhook(app, stale).status_code == 200
+    stale_receipt = (system.db.collection("telegram_sessions").document(context_id)
+                     .collection("updates").document("2901").get().to_dict())
+    assert stale_receipt is not None and stale_receipt["accepted"] is False
+    assert system.repository.get_context(context_id).get("pending_save_operation_id") is None
+
+    _queue_transcript(sdk_fakes, "B transcript")
+    assert system.dispatch_source(902, app).status_code == 200
+    _drive_preview_deliveries(system, app)
+    assert system.replies_to(903)[0]["text"] == "C transcript"
+    assert system.replies_to(902)[0]["text"] == "B transcript"
+
+    earlier_card = system.latest_card(context_id)
+    assert earlier_card is not None
+    assert system.webhook(app, _forward(
+        904, 1904, kind="text", text="later forwarding group",
+        date=1_793_300_000,
+    )).status_code == 200
+    assert _accepted_draft(system, [902, 903, 904]) == (context_id, draft_id)
+    system.drain_deliveries()
+
+    current = system.latest_card(context_id)
+    assert current is not None
+    assert current["notification_id"] != earlier_card["notification_id"]
+    controls = current["reply_markup"]["inline_keyboard"]
+    assert [[button["text"] for button in row] for row in controls] == [["Save"]]
+    cards = [snapshot.to_dict() or {}
+             for snapshot in system.db.collection("notification_outbox").stream()]
+    cards = [row for row in cards if row.get("draft_id") == draft_id
+             and row.get("receipt_card") is True]
+    save_cards = [row for row in cards
+                  if any(button.get("text") == "Save"
+                         for keyboard_row in row.get("reply_markup", {}).get("inline_keyboard", [])
+                         for button in keyboard_row)]
+    assert [row["notification_id"] for row in save_cards] == [current["notification_id"]]
+    current_token = current["receipt_control_token"]
+    assert current_token and current_token != old_token
+    message_id = current["message_id"]
+
+    system.intake.allowed_user_ids = frozenset({7, 8})
+    foreign = {
+        "update_id": 2902,
+        "callback_query": {
+            "id": "same-allowlist-foreign-actor", "from": {"id": 8},
+            "message": {
+                "message_id": message_id, "date": 1_793_000_000,
+                "chat": {"id": 77, "type": "private"}, "message_thread_id": 5,
+            },
+            "chat_instance": "private-77", "data": f"s:{current_token}",
+        },
+    }
+    assert system.webhook(app, foreign).status_code == 200
+    foreign_receipt = (system.db.collection("telegram_sessions").document(context_id)
+                       .collection("updates").document("2902").get().to_dict())
+    assert foreign_receipt is not None and foreign_receipt["accepted"] is False
+    wrong_card = system.repository.accept_receipt_save_callback(
+        2903, chat_id=77, user_id=7, thread_id=5, message_id=message_id + 1,
+        control_token=current_token, now=system.clock(),
+    )
+    wrong_topic = system.repository.accept_receipt_save_callback(
+        2906, chat_id=77, user_id=7, thread_id=6, message_id=message_id,
+        control_token=current_token, now=system.clock(),
+    )
+    assert wrong_card.accepted is False
+    assert wrong_topic.accepted is False
+    accepted = system.repository.accept_receipt_save_callback(
+        2904, chat_id=77, user_id=7, thread_id=5, message_id=message_id,
+        control_token=current_token, now=system.clock(),
+    )
+    duplicate = system.repository.accept_receipt_save_callback(
+        2905, chat_id=77, user_id=7, thread_id=5, message_id=message_id,
+        control_token=current_token, now=system.clock(),
+    )
+    assert accepted.accepted is True
+    assert duplicate.accepted is False
+    assert system.repository.get_notification(current["notification_id"])[
+        "receipt_control_token"
+    ] is None

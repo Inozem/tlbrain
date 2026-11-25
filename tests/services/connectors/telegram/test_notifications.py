@@ -93,6 +93,104 @@ def _run(awaitable):
             writer.close()
 
 
+def _preview_system(firestore_fake, sdk_fakes, monkeypatch, *, script=None):
+    """Build T011's opt-in app and route Telegram requests through a local script."""
+    import json
+
+    import httpx
+    from services.connectors.telegram.client import TelegramClient
+    from tests.services.connectors.telegram.test_audio_preview import _PreviewSystem
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    outcomes = list(script or [])
+
+    def install(client):
+        real_http = client._http
+
+        async def handle(request):
+            method = request.url.path.rsplit("/", 1)[-1]
+            payload = json.loads(request.content) if request.content else {}
+            if method == "sendMessage" and payload.get("reply_parameters"):
+                system.sent.append((method, payload))
+                outcome = outcomes.pop(0) if outcomes else "ok"
+                if outcome == "missing_reply":
+                    return httpx.Response(400, json={
+                        "ok": False, "error_code": 400,
+                        "description": "Bad Request: replied message not found",
+                    })
+                if outcome == "unknown":
+                    raise httpx.ReadTimeout("scripted unknown send outcome", request=request)
+                return httpx.Response(200, json={"ok": True, "result": {
+                    "message_id": 8000 + len(system.sent),
+                }})
+            return await real_http._transport.handle_async_request(request)
+
+        client._http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+    # The notification publisher is created by _PreviewSystem.__init__ before
+    # this test can install the transport factory, so bind it explicitly too.
+    install(system.notification_publisher.client)
+    base_init = TelegramClient.__init__
+
+    def scripted_init(client, token, *, http_client=None, timeout=30.0):
+        base_init(client, token, http_client=http_client, timeout=timeout)
+        install(client)
+
+    monkeypatch.setattr(TelegramClient, "__init__", scripted_init)
+    system.add_worker_app()
+    return system, outcomes
+
+
+def _drive_preview_deliveries(system, app=None, *, on_pending=None):
+    """Run real delivery outboxes, retrying only a persisted pending ledger row."""
+    cursor = 0
+    while cursor < len(system.tasks):
+        queued = system.tasks[cursor]
+        cursor += 1
+        payload = queued.get("body", {})
+        outbox_id = payload.get("outbox_id")
+        if (not isinstance(outbox_id, str)
+                or outbox_id in system.processed_delivery_outbox_ids):
+            continue
+        record = system._get_outbox_record(system.db, outbox_id)
+        if record is None or record.notification_id is None:
+            continue
+        system.clock.advance_to(record.schedule_at)
+        response = system.deliver(outbox_id, app)
+        attempts = 0
+        while response.status_code == 503:
+            notification = system.repository.get_notification(record.notification_id)
+            retry_at = notification.get("retry_not_before") if notification else None
+            assert isinstance(retry_at, datetime), (
+                "a pending preview delivery must persist its next retry deadline"
+            )
+            assert notification.get("state") in {"retry", "sending"}
+            assert attempts < 3, "the persisted preview delivery retry budget must be bounded"
+            attempts += 1
+            if on_pending is not None:
+                on_pending(notification)
+            system.clock.advance_to(retry_at)
+            response = system.deliver(outbox_id, app)
+        assert response.status_code == 200, response.text
+
+
+def _drive_preview_dispatches(system, app, task_start):
+    """Execute only newly emitted server-owned dispatch outboxes through the app."""
+    for queued in system.tasks[task_start:]:
+        payload = queued.get("body", {})
+        outbox_id = payload.get("outbox_id")
+        if (payload.get("target_kind") != "telegram_dispatch"
+                or payload.get("notification_id") is not None
+                or not isinstance(outbox_id, str)):
+            continue
+        response = asyncio.run(system.post(
+            app, "/internal/dispatch", system._record_payload(outbox_id),
+        ))
+        assert response.status_code == 200, response.text
+
+
 def test_lifecycle_body_accepts_only_server_result_and_omits_unrequested_link():
     common = dict(dialog_number=12, operation_id="op-1", service="save", stage="verification",
                   reason="completion_unverified")
@@ -1298,6 +1396,237 @@ def test_last_old_group_closure_refreshes_latest_card_after_terminal_group(fires
     assert replay == (first_old.notification_id, latest.notification_id)
     assert repo.get_notification(latest.notification_id) == latest_ready
     assert repo.get_notification(second_old.notification_id)["body"] == terminal_body
+
+
+@pytest.mark.offline
+def test_pending_audio_preview_does_not_publish_a_save_control(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    from tests.services.connectors.telegram.test_audio_preview import (
+        _PreviewSystem, _accepted_draft, _forward,
+    )
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    app = system.add_worker_app()
+    assert system.webhook(app, _forward(
+        691, 1691, kind="audio", file_id="audio-691",
+    )).status_code == 200
+    context_id, draft_id = _accepted_draft(system, [691])
+    system.drain_deliveries()
+
+    source = system.repository.list_messages(context_id, draft_id)[0]
+    assert source["transcription_state"] == "pending"
+    card = system.latest_card(context_id)
+    assert card is not None
+    assert card.get("receipt_control_token") is None
+    assert "Save" not in repr(card.get("reply_markup"))
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("manual_outcomes", "save_available"),
+    [(["unknown", "unknown", "ok"], True), (["unknown", "unknown", "unknown"], False)],
+)
+def test_retry_preview_uses_only_unconfirmed_parts_and_a_separate_bounded_round(
+    firestore_fake, sdk_fakes, monkeypatch, manual_outcomes, save_available,
+):
+    from tests.services.connectors.telegram.test_audio_preview import (
+        _accepted_draft, _forward, _queue_transcript,
+    )
+
+    system, _script = _preview_system(
+        firestore_fake, sdk_fakes, monkeypatch,
+        script=["ok", "unknown", "unknown", "unknown", *manual_outcomes],
+    )
+    app = system.apps[0]
+    assert system.webhook(app, _forward(
+        701, 1701, kind="audio", file_id="audio-701",
+    )).status_code == 200
+    context_id, draft_id = _accepted_draft(system, [701])
+    system.drain_deliveries()
+
+    transcript = "x" * 4_001
+    _queue_transcript(sdk_fakes, transcript)
+    assert system.dispatch_source(701, app).status_code == 200
+    _drive_preview_deliveries(system, app)
+
+    initial_parts = [payload for method, payload in system.sent
+                     if method == "sendMessage" and payload.get("reply_parameters")]
+    assert len(initial_parts) == 4
+    assert initial_parts[0]["reply_parameters"]["message_id"] == 701
+    assert all(payload["chat_id"] == 77 and payload.get("message_thread_id") == 5
+               for payload in initial_parts)
+    assert all(not payload["reply_parameters"].get("allow_sending_without_reply", False)
+               for payload in initial_parts)
+    assert [payload["text"] for payload in initial_parts[1:]] == [
+        initial_parts[1]["text"],
+    ] * 3
+    from tests.services.connectors.telegram.test_audio_preview import _assert_transcript
+    assert _assert_transcript(system.repository, context_id, draft_id, 701) == transcript
+    fallback_text = "x" * 32
+    assert not [payload for method, payload in system.sent
+                if method == "sendMessage" and "reply_parameters" not in payload
+                and fallback_text in payload.get("text", "")]
+    card = system.latest_card(context_id)
+    assert card is not None
+    assert card["reply_markup"]["inline_keyboard"][0][0]["text"] == "Retry preview"
+    retry_data = card["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert "Save" not in repr(card.get("reply_markup"))
+    generated_before_retry = [event for event in sdk_fakes.trace
+                              if event.get("boundary") == "gemini"
+                              and event.get("operation") == "generate_content"]
+    assert len(generated_before_retry) == 1
+    downloads_before_retry = list(system.audio_requests)
+
+    callback = {
+        "update_id": 2701,
+        "callback_query": {
+            "id": "preview-retry-1", "from": {"id": 7},
+            "message": {
+                "message_id": card["message_id"], "date": 1_793_000_000,
+                "chat": {"id": 77, "type": "private"}, "message_thread_id": 5,
+            },
+            "chat_instance": "private-77", "data": retry_data,
+        },
+    }
+    callback_task_start = len(system.tasks)
+    assert system.webhook(app, callback).status_code == 200
+    _drive_preview_dispatches(system, app, callback_task_start)
+    assert "Save" not in repr(system.latest_card(context_id).get("reply_markup"))
+    pending_observations = []
+
+    def assert_not_ready_before_confirmation(_notification):
+        current = system.latest_card(context_id)
+        assert current is not None
+        assert "Save" not in repr(current.get("reply_markup"))
+        pending_observations.append(True)
+
+    _drive_preview_deliveries(
+        system, app, on_pending=assert_not_ready_before_confirmation,
+    )
+    assert pending_observations
+
+    all_parts = [payload for method, payload in system.sent
+                 if method == "sendMessage" and payload.get("reply_parameters")]
+    assert len(all_parts) == 4 + len(manual_outcomes)
+    # The confirmed first part is retained across retry; only part 2 is sent
+    # again, from the exact source text committed before the first send.
+    assert [payload["reply_parameters"]["message_id"] for payload in all_parts].count(701) == len(all_parts)
+    assert all_parts[0]["text"] not in [payload["text"] for payload in all_parts[4:]]
+    assert all(payload["text"] == initial_parts[1]["text"] for payload in all_parts[4:])
+    assert len([event for event in sdk_fakes.trace
+                if event.get("boundary") == "gemini"
+                and event.get("operation") == "generate_content"]) == 1
+
+    latest = system.latest_card(context_id)
+    assert latest is not None
+    fresh_retry_data = None
+    if save_available:
+        assert latest["reply_markup"]["inline_keyboard"][0][0]["text"] == "Save"
+    else:
+        assert latest["reply_markup"]["inline_keyboard"][0][0]["text"] == "Retry preview"
+        assert "Save" not in repr(latest.get("reply_markup"))
+        fresh_retry_data = latest["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        assert fresh_retry_data != retry_data
+
+    # A redelivered click with a new update ID reuses the action token in both
+    # successful and exhausted rounds; it cannot open another send budget.
+    callback["update_id"] = 2702
+    callback["callback_query"]["id"] = "preview-retry-duplicate"
+    callback_task_start = len(system.tasks)
+    assert system.webhook(app, callback).status_code == 200
+    _drive_preview_dispatches(system, app, callback_task_start)
+    _drive_preview_deliveries(system, app)
+    duplicate_parts = [payload for method, payload in system.sent
+                       if method == "sendMessage" and payload.get("reply_parameters")]
+    assert len(duplicate_parts) == len(all_parts)
+    assert system.audio_requests == downloads_before_retry
+    assert len([event for event in sdk_fakes.trace
+                if event.get("boundary") == "gemini"
+                and event.get("operation") == "generate_content"]) == len(generated_before_retry)
+
+    sent_before_stale = len([payload for method, payload in system.sent
+                             if method == "sendMessage" and payload.get("reply_parameters")])
+    downloads_before_stale = list(system.audio_requests)
+    recognition_before_stale = len([event for event in sdk_fakes.trace
+                                    if event.get("boundary") == "gemini"
+                                    and event.get("operation") == "generate_content"])
+    assert system.webhook(app, _forward(
+        700, 1700, kind="text", text="an earlier composition member",
+    )).status_code == 200
+    _drive_preview_deliveries(system, app)
+    callback["update_id"] = 2703
+    callback["callback_query"]["id"] = "preview-retry-stale"
+    if fresh_retry_data is not None:
+        callback["callback_query"]["data"] = fresh_retry_data
+    callback_task_start = len(system.tasks)
+    assert system.webhook(app, callback).status_code == 200
+    _drive_preview_dispatches(system, app, callback_task_start)
+    _drive_preview_deliveries(system, app)
+    after_stale = [payload for method, payload in system.sent
+                   if method == "sendMessage" and payload.get("reply_parameters")]
+    assert len(after_stale) == sent_before_stale
+    assert system.audio_requests == downloads_before_stale
+    assert len([event for event in sdk_fakes.trace
+                if event.get("boundary") == "gemini"
+                and event.get("operation") == "generate_content"]) == recognition_before_stale
+
+    assert _accepted_draft(system, [700, 701]) == (context_id, draft_id)
+
+
+@pytest.mark.offline
+def test_missing_native_reply_uses_stable_source_fallback_after_late_insert(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    from tests.services.connectors.telegram.test_audio_preview import (
+        _accepted_draft, _forward, _queue_transcript,
+    )
+
+    system, _script = _preview_system(
+        firestore_fake, sdk_fakes, monkeypatch, script=["missing_reply", "ok"],
+    )
+    app = system.apps[0]
+    original_date = 1_793_100_000
+    assert system.webhook(app, _forward(
+        703, 1703, kind="audio", file_id="audio-703", date=original_date,
+    )).status_code == 200
+    context_id, draft_id = _accepted_draft(system, [703])
+    system.drain_deliveries()
+    _queue_transcript(sdk_fakes, "transcript for the original voice")
+    assert system.dispatch_source(703, app).status_code == 200
+    _drive_preview_deliveries(system, app)
+
+    fallback = [payload for method, payload in system.sent
+                if method == "sendMessage" and "reply_parameters" not in payload
+                and "transcript for the original voice" in payload.get("text", "")]
+    assert len(fallback) == 1
+    original_fallback = fallback[0]["text"]
+    assert "703" in original_fallback
+    assert "Position in this preview" in original_fallback
+    position_suffix = original_fallback.split("Position in this preview", 1)[1].lstrip(" :#\t")
+    assert position_suffix.startswith("1")
+    original_source_time = datetime.fromtimestamp(
+        original_date - 60, tz=timezone.utc,
+    ).strftime("%H:%M")
+    assert original_source_time in original_fallback
+    native_attempts = [payload for method, payload in system.sent
+                       if method == "sendMessage" and payload.get("reply_parameters")]
+    assert len(native_attempts) == 1
+    assert native_attempts[0]["reply_parameters"]["message_id"] == 703
+    assert native_attempts[0]["chat_id"] == 77
+    assert native_attempts[0]["message_thread_id"] == 5
+
+    assert system.webhook(app, _forward(
+        702, 1702, kind="audio", file_id="audio-702", date=original_date,
+    )).status_code == 200
+    assert _accepted_draft(system, [702, 703]) == (context_id, draft_id)
+    system.drain_deliveries()
+    fallback_after_insert = [payload for method, payload in system.sent
+                             if method == "sendMessage" and "reply_parameters" not in payload
+                             and "transcript for the original voice" in payload.get("text", "")]
+    assert fallback_after_insert == fallback
 
 
 @pytest.mark.parametrize("retry_after, expected", [
