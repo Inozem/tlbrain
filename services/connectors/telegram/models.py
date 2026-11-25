@@ -400,6 +400,39 @@ class TelegramTranscriptionState(StrEnum):
     NOT_REQUIRED = "not_required"
 
 
+class TelegramAudioProcessingState(StrEnum):
+    """Source-scoped lifecycle for durable Telegram audio processing."""
+
+    PENDING = "pending"
+    PROCESSING = "processing"
+    AWAITING_RESEND = "awaiting_resend"
+    TRANSCRIBED = "transcribed"
+
+
+class TelegramAudioTextCheckpointState(StrEnum):
+    """Safe result of checking an immutable source transcript checkpoint."""
+
+    ABSENT = "absent"
+    VERIFIED = "verified"
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramAudioSourceLease:
+    """Metadata-only authority returned by an exact-source processing claim."""
+
+    context_id: str
+    draft_id: str
+    source_id: int
+    input_epoch: int
+    owner: str
+    fence: int
+    slot_id: str
+    expires_at: datetime
+    rpc_deadline_at: datetime
+    lease_check_outbox_id: str
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramContext:
     chat_id: int
