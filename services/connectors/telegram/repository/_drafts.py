@@ -861,7 +861,11 @@ class _TelegramDraftMixin:
         context_id = _identifier(context_id, "context_id")
         draft_id = _identifier(draft_id, "draft_id")
         message_id = _integer(message_id, "message_id", minimum=1)
-        allowed_errors = {"unsupported_audio", "download_failed", "transcription_failed"}
+        allowed_errors = {
+            "unsupported_audio", "invalid_audio", "conflicting_metadata",
+            "audio_too_large", "access_denied", "download_failed",
+            "service_unavailable", "transcription_failed",
+        }
         if error_code not in allowed_errors or len(error_code) > 48:
             raise ValueError("transcription error code is invalid")
         message_ref = _document_ref(

@@ -1931,6 +1931,7 @@ def _default_telegram_runtime_harness(firestore_fake, sdk_fakes, monkeypatch, *,
                                       heartbeat_interval_seconds=None):
     """Build the real default Telegram queue app with only external boundaries faked."""
     from google.genai import types
+    from tests.fixtures.telegram_audio_media import OGG_OPUS
     from services.connectors.telegram.app.main import create_app
     from services.connectors.telegram.client import TelegramClient
     from services.connectors.telegram.runtime.factory import build_default_queue_worker
@@ -2037,7 +2038,7 @@ def _default_telegram_runtime_harness(firestore_fake, sdk_fakes, monkeypatch, *,
                     return audio_responses.pop(request.url.path)
                 if isinstance(audio_responses, list):
                     return audio_responses.pop(0)
-            return httpx.Response(200, content=b"synthetic-audio", headers={"content-type": "audio/ogg"})
+            return httpx.Response(200, content=OGG_OPUS, headers={"content-type": "audio/ogg"})
         payload = json.loads(request.content)
         sent.append((request.url.path.rsplit("/", 1)[-1], payload))
         if bot_responses:
@@ -2866,12 +2867,13 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
     from google.genai import types
     from core.integrations.firestore.outbox import get_outbox_record, task_payload
     from tests.fixtures import sdk_fakes as sdk_module
+    from tests.fixtures.telegram_audio_media import AUDIO_SAMPLES, OGG_OPUS
 
     runtime = _default_telegram_runtime_harness(firestore_fake, sdk_fakes, monkeypatch)
     runtime.route_response("save")
     first_text = "\u0417\u0434\u0440\u0430\u0432\u0441\u0442\u0432\u0443\u0439\u0442\u0435 transcript / English sentence."
     second_text = "English phrase mixed with \u05e9\u05dc\u05d5\u05dd."
-    first_bytes, second_bytes = b"first-audio-bytes", b"second-audio-bytes"
+    first_bytes, second_bytes = OGG_OPUS, AUDIO_SAMPLES["audio/wav"]
     for transcript in (first_text, second_text):
         sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
             candidates=[types.Candidate(content=types.Content(parts=[types.Part(text=transcript)]))],
@@ -2935,7 +2937,7 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
             200, content=first_bytes, headers={"content-type": "audio/ogg"},
         ),
         "/file/bot123456:synthetic-token/voice/second.ogg": httpx.Response(
-            200, content=second_bytes, headers={"content-type": "audio/ogg"},
+            200, content=second_bytes, headers={"content-type": "audio/wav"},
         ),
     })
 

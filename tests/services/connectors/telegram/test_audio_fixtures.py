@@ -45,10 +45,15 @@ def test_ogg_fixtures_have_checkable_opus_and_unsupported_pages():
 
 
 def test_audio_sample_catalog_covers_supported_mime_types():
-    from services.connectors.telegram.audio import _SUPPORTED_AUDIO_MIME_TYPES
+    from services.connectors.telegram.audio_formats import detect_audio_format
 
-    assert media.AUDIO_SAMPLES.keys() == _SUPPORTED_AUDIO_MIME_TYPES
     assert all(isinstance(sample, bytes) and sample for sample in media.AUDIO_SAMPLES.values())
+    assert len(media.AUDIO_SAMPLES) == 16
+    assert {"audio/mpeg", "audio/opus", "audio/x-m4a", "audio/x-wav"} <= media.AUDIO_SAMPLES.keys()
+    for mime_type, sample in media.AUDIO_SAMPLES.items():
+        source_mime = f"{mime_type}; rate=48000" if mime_type == "audio/l16" else mime_type
+        result = detect_audio_format(sample, source_mime=source_mime)
+        assert result.error_code is None and result.mime_type is not None, mime_type
     assert media.AUDIO_SAMPLES["audio/ogg"] == media.OGG_OPUS
 
 

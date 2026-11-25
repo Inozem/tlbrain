@@ -723,6 +723,33 @@ def test_valid_ogg_is_passed_to_gemini_byte_for_byte_in_both_modes(mode):
         assert files.uploaded[0][1] == "audio/ogg"
 
 
+def test_actual_inline_size_over_estimate_falls_back_to_files(monkeypatch):
+    from services.connectors.telegram import audio as audio_module
+
+    original_request_size = audio_module._request_size
+    models = _CaptureModels()
+    files = _Files()
+    limit = 10_000
+
+    def slightly_larger_payload(part, config):
+        actual = original_request_size(part, config)
+        inline = getattr(part, "inline_data", None)
+        if inline is not None and inline.data:
+            return limit + 1
+        return actual
+
+    monkeypatch.setattr(audio_module, "_request_size", slightly_larger_payload)
+    _run(_service(
+        _Telegram({"file-1": _download()}), _Repository(), _GeminiFactory(models, files),
+        inline_request_limit_bytes=limit,
+    ).process_messages([_message(1)], draft_id="draft-inline-fallback", analyze=lambda rows: rows))
+
+    assert len(models.calls) == 1
+    assert files.uploaded[0][0] == OGG_OPUS
+    assert files.uploaded[0][1] == "audio/ogg"
+    assert getattr(models.calls[0]["contents"], "file_data", None) is not None
+
+
 @pytest.mark.parametrize("mime_type", ["audio/ogg", "application/octet-stream", ""])
 def test_valid_small_ogg_is_recognized_once_without_relying_on_download_mime(mime_type):
     models = _Models({OGG_OPUS: "verbatim"})
@@ -808,6 +835,106 @@ def test_invalid_or_unsupported_audio_never_calls_gemini(invalid_audio):
     assert models.calls == []
     assert factory.files.uploaded == []
     assert telegram.requested == ["file-1"]
+
+
+def test_bounded_valid_audio_is_not_rejected_for_differing_size_hints():
+    models = _Models({OGG_OPUS: "ok"})
+    message = {
+        **_message(1, audio_mime_type="audio/ogg"),
+        "audio_file_size": len(OGG_OPUS) + 7,
+    }
+    telegram = _Telegram({"file-1": _download(OGG_OPUS, size=len(OGG_OPUS) + 11)})
+
+    _run(_service(telegram, _Repository(), _GeminiFactory(models)).process_messages(
+        [message], draft_id="draft-size-hints", analyze=lambda rows: rows,
+    ))
+
+    assert len(models.calls) == 1
+
+
+def test_conflicting_audio_metadata_has_a_visible_safe_reason_checkpoint():
+    class Repository(_Repository):
+        def __init__(self):
+            super().__init__()
+            self.failure_checkpoints = []
+
+        def checkpoint_transcription_failure(self, context_id, draft_id, message_id, error_code):
+            self.failure_checkpoints.append((context_id, draft_id, message_id, error_code))
+
+    repository = Repository()
+    telegram = _Telegram({"file-1": _download(bytes.fromhex("00 01 00 02"), mime_type="audio/alaw")})
+    models = _CaptureModels()
+    service = _service(
+        telegram, repository, _GeminiFactory(models), context_id="audio-context",
+    )
+
+    with pytest.raises(ValueError, match="conflicting_metadata"):
+        _run(service.process_messages(
+            [_message(1, audio_mime_type="audio/l16; rate=8000")],
+            draft_id="draft-conflicting-metadata", analyze=lambda rows: rows,
+        ))
+
+    assert models.calls == []
+    assert repository.failure_checkpoints == [
+        ("audio-context", "draft-conflicting-metadata", 1, "conflicting_metadata"),
+    ]
+
+
+def test_telegram_download_size_error_is_terminal_and_checkpointed_as_size(firestore_fake):
+    from services.connectors.telegram.client import TelegramAPIError
+
+    client = firestore_fake.client_class()
+    context_ref = client.collection(SESSIONS).document("audio-context")
+    now = datetime.now(timezone.utc)
+    register_operation(client, context_ref, "audio-operation", identity_digest="d", input_ref="i", now=now)
+    lease = claim_head(client, context_ref, owner="audio-worker", now=now)
+    assert lease is not None
+
+    class Clock:
+        def now(self):
+            return now
+
+    class Repository(_Repository):
+        def __init__(self):
+            super().__init__()
+            self.failure_checkpoints = []
+
+        def checkpoint_transcription_failure(self, context_id, draft_id, message_id, error_code):
+            self.failure_checkpoints.append((context_id, draft_id, message_id, error_code))
+
+    class SizeTelegram(_Telegram):
+        async def download_audio(self, file_id):
+            self.requested.append(file_id)
+            raise TelegramAPIError("size")
+
+    repository = Repository()
+    telegram = SizeTelegram({})
+    models = _CaptureModels()
+    factory = _GeminiFactory(models)
+    governor = RetryGovernor(
+        client, clock=Clock(), retry_store=QueueOperationRetryStore(client, context_ref),
+    )
+    service = _service(telegram, repository, factory, context_id="audio-context")
+    kwargs = {
+        "retry_governor": governor,
+        "operation_id": "audio-operation",
+        "operation_lease": lease,
+    }
+
+    with pytest.raises(ValueError, match="size"):
+        _run(service.process_messages(
+            [_message(1)], draft_id="draft-audio", analyze=lambda rows: rows, **kwargs,
+        ))
+    with pytest.raises(RetryBudgetExceeded):
+        _run(service.process_messages(
+            [_message(1)], draft_id="draft-audio", analyze=lambda rows: rows, **kwargs,
+        ))
+
+    assert telegram.requested == ["file-1"]
+    assert models.calls == [] and factory.files.uploaded == []
+    assert repository.failure_checkpoints == [
+        ("audio-context", "draft-audio", 1, "audio_too_large"),
+    ]
 
 
 def test_default_audio_size_limit_matches_telegram_download_ceiling():
@@ -1055,6 +1182,58 @@ def test_audio_gemini_402_is_terminal_and_does_not_repeat_provider_call(firestor
     assert "private-marker" not in repr(stage.last_error)
 
 
+def test_permanent_audio_input_failure_keeps_specific_checkpoint_on_replay(firestore_fake):
+    client = firestore_fake.client_class()
+    context_ref = client.collection(SESSIONS).document("audio-context")
+    now = datetime.now(timezone.utc)
+    register_operation(client, context_ref, "audio-operation", identity_digest="d", input_ref="i", now=now)
+    lease = claim_head(client, context_ref, owner="audio-worker", now=now)
+    assert lease is not None
+
+    class Clock:
+        def now(self):
+            return now
+
+    class Repository(_Repository):
+        def __init__(self):
+            super().__init__()
+            self.failure_checkpoints = []
+
+        def checkpoint_transcription_failure(self, context_id, draft_id, message_id, error_code):
+            self.failure_checkpoints.append((context_id, draft_id, message_id, error_code))
+
+    repository = Repository()
+    governor = RetryGovernor(
+        client, clock=Clock(), retry_store=QueueOperationRetryStore(client, context_ref),
+    )
+    telegram = _Telegram({"file-1": _download(b"<html>not audio</html>", mime_type="audio/ogg")})
+    service = _service(
+        telegram, repository, _GeminiFactory(_CaptureModels()), context_id="audio-context",
+    )
+    kwargs = {
+        "retry_governor": governor,
+        "operation_id": "audio-operation",
+        "operation_lease": lease,
+    }
+
+    with pytest.raises(ValueError):
+        _run(service.process_messages(
+            [_message(1)], draft_id="draft-audio", analyze=lambda rows: rows, **kwargs,
+        ))
+    assert repository.failure_checkpoints == [
+        ("audio-context", "draft-audio", 1, "invalid_audio"),
+    ]
+
+    with pytest.raises(RetryBudgetExceeded):
+        _run(service.process_messages(
+            [_message(1)], draft_id="draft-audio", analyze=lambda rows: rows, **kwargs,
+        ))
+    assert repository.failure_checkpoints == [
+        ("audio-context", "draft-audio", 1, "invalid_audio"),
+    ]
+    assert telegram.requested == ["file-1"]
+
+
 def test_audio_persistence_error_preserves_checkpoint_without_failure_checkpoint():
     class Repository(_Repository):
         def __init__(self):
@@ -1162,3 +1341,17 @@ def test_context_checkpoint_supports_synchronous_repository_success_and_failure(
         ("completed", "42_5", "draft-context", 1, "verbatim"),
         ("failed", "42_5", "draft-context", 2, "download_failed"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(401, "access_denied"), (403, "access_denied"), (429, "service_unavailable"),
+     (503, "service_unavailable"), (402, "transcription_failed")],
+)
+def test_provider_http_failures_map_to_safe_audio_checkpoint_codes(status, expected):
+    from services.connectors.telegram.audio import _checkpoint_audio_error_code
+
+    class ProviderError(RuntimeError):
+        code = status
+
+    assert _checkpoint_audio_error_code(ProviderError("private provider detail")) == expected
