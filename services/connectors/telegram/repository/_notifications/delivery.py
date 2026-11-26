@@ -692,6 +692,7 @@ class _NotificationDeliveryMixin:
             "delivered_at": None if stale_revision else now, "failed_at": None,
         })
         if (data.get("receipt_card") is True
+                and data.get("first_ack_confirmed") is not True
                 and data.get("attempt_receipt_ack_revision") == revision
                 and isinstance(data.get("draft_id"), str)
                 and type(data.get("dialog_number")) is int):

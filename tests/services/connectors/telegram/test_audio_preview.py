@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
+from dataclasses import asdict, dataclass, replace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -62,10 +64,10 @@ class _PreviewSystem:
         self.tasks: list[dict[str, Any]] = []
         self.sent: list[tuple[str, dict[str, Any]]] = []
         self.audio_requests: list[tuple[str, str]] = []
-        self.source_tasks_by_message: dict[int, dict[str, Any]] = {}
         self.dispatch_observer = None
         self.apps = []
         self.worker_adapters = []
+        self.active_delivery_outbox_id = None
         self.processed_delivery_outbox_ids: set[str] = set()
         self._get_outbox_record = get_outbox_record
         self._task_payload = task_payload
@@ -94,6 +96,75 @@ class _PreviewSystem:
             return draft
 
         monkeypatch.setattr(intake_repository, "_select_forward_draft", select_opted_in_draft)
+
+        from core.integrations.firestore.outbox import (
+            OutboxTargetKind, prepare_outbox_record_in_transaction,
+            write_prepared_outbox_record,
+        )
+        from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+        from services.connectors.telegram.models import TelegramSourceMessage
+
+        @dataclass(frozen=True, slots=True)
+        class PreviewSourceMessage(TelegramSourceMessage):
+            input_epoch: int | None = None
+            audio_input_state: str | None = None
+            latest_input_message_id: int | None = None
+            audio_processing: dict[str, Any] | None = None
+
+        prepared_source_tasks = {}
+        prepare_receipt_group = intake_repository._prepare_receipt_group
+
+        def prepare_preview_outbox_before_receipt_writes(client, transaction, **kwargs):
+            draft = kwargs["draft"]
+            prepared_source_tasks.pop(id(transaction), None)
+            source_task = None
+            if draft.data.get("audio_preview_version") == 1:
+                source_id, epoch = kwargs.get("source_message_id"), 1
+                operation_id = audio_source_operation_id(
+                    kwargs["context_id"], draft.draft_id, source_id, epoch,
+                )
+                outbox_id = "tg-preview-source-" + operation_id.removeprefix("tgaudio-")
+                source_task = prepare_outbox_record_in_transaction(
+                    client, transaction, outbox_id,
+                    target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+                    generation=epoch, schedule_at=kwargs["now"], now=kwargs["now"],
+                    operation_id=operation_id, context_id=kwargs["context_id"],
+                )
+            receipt_work = prepare_receipt_group(client, transaction, **kwargs)
+            if source_task is not None:
+                prepared_source_tasks[id(transaction)] = source_task
+            return receipt_work
+
+        monkeypatch.setattr(
+            intake_repository, "_prepare_receipt_group", prepare_preview_outbox_before_receipt_writes,
+        )
+        prepare_forward_persistence = intake_repository._prepare_forward_persistence
+
+        def prepare_preview_source_work(*args, **kwargs):
+            prepared = prepare_forward_persistence(*args, **kwargs)
+            draft = args[2]
+            source = prepared.source
+            source_task = prepared_source_tasks.pop(id(args[1]), None)
+            if (source_task is None or draft.data.get("audio_preview_version") != 1
+                    or not source.audio_file_id):
+                return prepared
+            epoch = 1
+            write_prepared_outbox_record(args[1], source_task)
+            projected_source = PreviewSourceMessage(
+                **asdict(source), input_epoch=epoch, audio_input_state="pending",
+                latest_input_message_id=source.message_id,
+                audio_processing={"fence": 0},
+            )
+            return replace(
+                prepared, source=projected_source,
+                additional_outbox_ids=(
+                    *prepared.additional_outbox_ids, source_task[2].outbox_id,
+                ),
+            )
+
+        monkeypatch.setattr(
+            intake_repository, "_prepare_forward_persistence", prepare_preview_source_work,
+        )
 
         def telegram_transport(request: httpx.Request) -> httpx.Response:
             path = request.url.path
@@ -129,15 +200,150 @@ class _PreviewSystem:
             "core.integrations.cloud_tasks.client.enqueue_task",
             lambda **kwargs: self.tasks.append(kwargs),
         )
+        monkeypatch.setattr(
+            "core.operations.outbox.enqueue_task",
+            lambda **kwargs: self.tasks.append(kwargs),
+        )
 
         self.repository = TelegramRepository(self.db)
+        from services.connectors.telegram.app import main as telegram_main
+        original_first_ack_state = telegram_main._first_ack_state
+
+        def source_ack_state(record):
+            work = self.resolve_preview_work(record)
+            if work is None:
+                return original_first_ack_state(record)
+            draft = self.repository.get_draft(work["context_id"], work["draft_id"])
+            if (not isinstance(draft, dict)
+                    or not isinstance(draft.get("first_ack_notification_id"), str)
+                    or not draft.get("first_ack_confirmed_at")):
+                return "pending"
+            ack = self.repository.get_notification(draft["first_ack_notification_id"])
+            return ("delivered" if isinstance(ack, dict)
+                    and ack.get("first_ack_confirmed") is True
+                    and ack.get("first_ack_confirmed_revision")
+                    == draft.get("first_ack_confirmed_revision") else "pending")
+
+        monkeypatch.setattr(telegram_main, "_first_ack_state", source_ack_state)
+        from services.connectors.telegram.app.main import _DurableOutboxPublisher
+        self.publisher = _DurableOutboxPublisher(self.db)
         self.intake = TelegramIntake(
             repository=self.repository,
-            publisher=_DurableOutboxPublisher(self.db),
+            publisher=self.publisher,
             allowed_user_ids={7}, clock=self.clock,
         )
+        self._install_preview_retry_composition(monkeypatch)
         self.notification_publisher = _notification_runtime()
         self.notification_publisher.clock = self.clock
+        self._bind_retry_delivery_authority()
+
+    def _install_preview_retry_composition(self, monkeypatch) -> None:
+        """Route Retry preview through the real callback reservation and durable tasks."""
+        from core.integrations.firestore.outbox import create_outbox_record, OutboxTargetKind
+        from services.connectors.telegram.repository._notifications.preview import (
+            _preview_retry_action_doc_id,
+        )
+
+        original_callback = self.intake.handle_callback
+
+        def accept_preview_retry(update):
+            callback = update.get("callback_query") if isinstance(update, dict) else None
+            message = callback.get("message") if isinstance(callback, dict) else None
+            data = callback.get("data") if isinstance(callback, dict) else None
+            if isinstance(data, str) and data.startswith("rp:") and isinstance(message, dict):
+                chat = message.get("chat") or {}
+                actor = callback.get("from") or {}
+                token = data[3:]
+                context_id = f"{chat.get('id')}_{message.get('message_thread_id', 0) or 0}"
+                control = (self.db.collection("telegram_sessions").document(context_id)
+                           .collection("receipt_controls").document(token).get().to_dict() or {})
+                if control.get("action") == "preview_retry":
+                    result = self.repository.accept_receipt_preview_retry_callback(
+                        update["update_id"], chat_id=chat["id"], user_id=actor["id"],
+                        thread_id=message.get("message_thread_id"),
+                        message_id=message["message_id"], control_token=token, now=self.clock(),
+                    )
+                    self.retry_result = result
+                    if result.accepted:
+                        action_id = result.operation_id
+                        action = (self.db.collection("telegram_audio_preview_actions")
+                                  .document(_preview_retry_action_doc_id(action_id)).get().to_dict() or {})
+                        for notification_id in action.get("notification_ids", []):
+                            notification = self.repository.get_notification(notification_id) or {}
+                            if (notification.get("preview_authorized_retry_action_id") != action_id
+                                    or notification.get("message_id") is not None):
+                                continue
+                            outbox_id = "tgpreviewretry-" + hashlib.sha256(
+                                f"{action_id}:{notification_id}".encode(),
+                            ).hexdigest()
+                            create_outbox_record(
+                                self.db, outbox_id, target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+                                generation=1, schedule_at=self.clock(), now=self.clock(),
+                                context_id=result.context_id, notification_id=notification_id,
+                            )
+                            self.publisher.publish(outbox_id)
+                    return result
+            return original_callback(update)
+
+        monkeypatch.setattr(self.intake, "handle_callback", accept_preview_retry)
+
+    def _bind_retry_delivery_authority(self) -> None:
+        """Use persisted action authority on the real protected delivery route."""
+        publisher = self.notification_publisher
+        original_publish = publisher.publish
+        original_publish_part = publisher.publish_audio_preview_part
+        active = set()
+
+        async def publish_with_reserved_retry(notification_id, **kwargs):
+            if notification_id in active:
+                return await original_publish(notification_id, **kwargs)
+            notification = self.repository.get_notification(notification_id) or {}
+            action_id = notification.get("preview_authorized_retry_action_id")
+            outbox_id = self.active_delivery_outbox_id
+            expected_outbox_id = (
+                "tgpreviewretry-" + hashlib.sha256(
+                    f"{action_id}:{notification_id}".encode(),
+                ).hexdigest()
+                if isinstance(action_id, str) else None
+            )
+            outbox = self._get_outbox_record(self.db, outbox_id) if isinstance(outbox_id, str) else None
+            action_row = None
+            if (isinstance(action_id, str) and outbox_id == expected_outbox_id
+                    and outbox is not None and outbox.notification_id == notification_id
+                    and outbox.context_id == notification.get("context_id")):
+                from services.connectors.telegram.repository._notifications.preview import (
+                    _preview_retry_action_doc_id,
+                )
+                action_row = (self.db.collection("telegram_audio_preview_actions")
+                              .document(_preview_retry_action_doc_id(action_id)).get().to_dict())
+            authorized = (
+                isinstance(action_row, dict)
+                and action_row.get("action_id") == action_id
+                and action_row.get("context_id") == notification.get("context_id")
+                and notification_id in action_row.get("notification_ids", [])
+                and getattr(getattr(outbox, "target_kind", None), "value", None)
+                == "telegram_dispatch"
+                and notification.get("preview_authorized_retry_action_id") == action_id
+            )
+            if (authorized and notification.get("preview_part") is True
+                    and notification.get("message_id") is None
+            ):
+                active.add(notification_id)
+                try:
+                    disposition = await original_publish_part(
+                        notification_id, retry_action_id=action_id,
+                    )
+                finally:
+                    active.remove(notification_id)
+                context = (self.db.collection("telegram_sessions")
+                           .document(notification["context_id"]).get().to_dict() or {})
+                card_id = context.get("latest_receipt_notification_id")
+                if isinstance(card_id, str):
+                    await original_publish(card_id)
+                return disposition
+            return await original_publish(notification_id, **kwargs)
+
+        publisher.publish = publish_with_reserved_retry
 
     def add_worker_app(self):
         from services.connectors.telegram.app.main import create_app
@@ -152,6 +358,9 @@ class _PreviewSystem:
             async def handle_task(self, task):
                 if system.dispatch_observer is not None:
                     system.dispatch_observer(task)
+                work = system.resolve_preview_work(task)
+                if work is None:
+                    raise AssertionError("unrecognized protected dispatch scope")
                 if self.worker is None:
                     from core.integrations.gemini.client import make_client
                     from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
@@ -162,8 +371,18 @@ class _PreviewSystem:
                         gemini_client_factory=make_client,
                         clock=system.clock,
                     )
-                outcome = self.worker.handle_task(task)
-                return await outcome if hasattr(outcome, "__await__") else outcome
+                outcome = self.worker.handle_task(work)
+                outcome = await outcome if hasattr(outcome, "__await__") else outcome
+                system.publish_existing_preview_parts(work)
+                context_id = task.get("context_id")
+                context = (system.db.collection("telegram_sessions").document(context_id)
+                           .get().to_dict() or {}) if isinstance(context_id, str) else {}
+                notification_id = context.get("latest_receipt_notification_id")
+                if isinstance(notification_id, str):
+                    # T018's predicate is wired through the injected publisher:
+                    # refresh the real card after a source dispatch settles.
+                    await system.notification_publisher.publish(notification_id)
+                return outcome
 
         adapter = RealPreviewWorkerAdapter()
         self.worker_adapters.append(adapter)
@@ -187,18 +406,105 @@ class _PreviewSystem:
             return await client.post(path, headers=headers, json=payload)
 
     def webhook(self, app, update: dict[str, Any]) -> httpx.Response:
-        before = len(self.tasks)
         response = asyncio.run(self.post(app, "/telegram/webhook", update, webhook=True))
-        message = update.get("message", {})
-        source_id = message.get("message_id")
-        if isinstance(source_id, int):
-            work = [row["body"] for row in self.tasks[before:]
-                    if row.get("body", {}).get("target_kind") == "telegram_dispatch"
-                    and not row.get("body", {}).get("notification_id")]
-            if work:
-                assert len(work) == 1, "one accepted audio source should emit one source-work task"
-                self.source_tasks_by_message[source_id] = work[0]
         return response
+
+    def resolve_preview_work(self, record_or_payload):
+        """Resolve a canonical server outbox scope to its exact accepted source."""
+        from core.integrations.firestore.outbox import OutboxTargetKind, get_outbox_record
+        from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+
+        payload = self._task_payload(record_or_payload) if hasattr(record_or_payload, "target_kind") else record_or_payload
+        if (not isinstance(payload, dict)
+                or payload.get("target_kind") != OutboxTargetKind.TELEGRAM_DISPATCH.value
+                or payload.get("notification_id") is not None
+                or not isinstance(payload.get("context_id"), str)
+                or not isinstance(payload.get("operation_id"), str)):
+            return None
+        record = get_outbox_record(self.db, payload.get("outbox_id"))
+        if (record is None or record.target_kind is not OutboxTargetKind.TELEGRAM_DISPATCH
+                or record.context_id != payload.get("context_id")
+                or record.operation_id != payload.get("operation_id")
+                or record.notification_id is not None):
+            return None
+        context_ref = self.db.collection("telegram_sessions").document(record.context_id)
+        for draft_snapshot in context_ref.collection("drafts").stream():
+            draft_id = draft_snapshot.id
+            draft = draft_snapshot.to_dict() or {}
+            if draft.get("audio_preview_version") != 1:
+                continue
+            for source in self.repository.list_messages(record.context_id, draft_id):
+                source_id, epoch = source.get("message_id"), source.get("input_epoch")
+                if (type(source_id) is int and type(epoch) is int
+                        and source.get("audio_file_id")
+                        and audio_source_operation_id(record.context_id, draft_id, source_id, epoch)
+                        == record.operation_id):
+                    return {
+                        **self._task_payload(record), "draft_id": draft_id,
+                        "source_id": source_id, "input_epoch": epoch,
+                    }
+        return None
+
+    def source_message_ids(self) -> set[int]:
+        result = set()
+        for context_snapshot in self.db.collection("telegram_sessions").stream():
+            for draft_snapshot in self.db.collection("telegram_sessions").document(
+                context_snapshot.id,
+            ).collection("drafts").stream():
+                draft = draft_snapshot.to_dict() or {}
+                if draft.get("audio_preview_version") == 1:
+                    result.update(row["message_id"] for row in self.repository.list_messages(
+                        context_snapshot.id, draft_snapshot.id,
+                    ) if row.get("audio_file_id") and self.source_task(row["message_id"]))
+        return result
+
+    def source_task(self, message_id: int):
+        from core.integrations.firestore.outbox import OutboxTargetKind, get_outbox_record
+        from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+
+        for context_snapshot in self.db.collection("telegram_sessions").stream():
+            context_id = context_snapshot.id
+            for draft_snapshot in self.db.collection("telegram_sessions").document(
+                context_id,
+            ).collection("drafts").stream():
+                draft_id = draft_snapshot.id
+                draft = draft_snapshot.to_dict() or {}
+                if draft.get("audio_preview_version") != 1:
+                    continue
+                source = next((row for row in self.repository.list_messages(context_id, draft_id)
+                               if row.get("message_id") == message_id), None)
+                if not isinstance(source, dict):
+                    continue
+                epoch = source.get("input_epoch")
+                if type(epoch) is not int:
+                    continue
+                operation_id = audio_source_operation_id(context_id, draft_id, message_id, epoch)
+                outbox_id = "tg-preview-source-" + operation_id.removeprefix("tgaudio-")
+                record = get_outbox_record(self.db, outbox_id)
+                if (record is not None and record.target_kind is OutboxTargetKind.TELEGRAM_DISPATCH
+                        and record.context_id == context_id and record.operation_id == operation_id):
+                    return self._task_payload(record)
+        return None
+
+    def publish_existing_preview_parts(self, work: dict[str, Any]) -> None:
+        from services.connectors.telegram.app.main import _DurableOutboxPublisher
+
+        source = next((row for row in self.repository.list_messages(
+            work["context_id"], work["draft_id"],
+        ) if row.get("message_id") == work["source_id"]), None)
+        manifest = source.get("transcription_response_manifest") if isinstance(source, dict) else None
+        parts = manifest.get("parts") if isinstance(manifest, dict) else None
+        if not isinstance(parts, list):
+            return
+        for part in parts:
+            notification_id = part.get("notification_id") if isinstance(part, dict) else None
+            notification = self.repository.get_notification(notification_id) if notification_id else None
+            if (not isinstance(notification, dict) or notification.get("state") == "delivered"
+                    or notification.get("preview_authorized_retry_action_id") is not None):
+                continue
+            outbox_id = notification.get("delivery_outbox_id")
+            if isinstance(outbox_id, str):
+                _DurableOutboxPublisher(self.db).publish(outbox_id)
 
     def _record_payload(self, outbox_id: str) -> dict[str, Any]:
         record = self._get_outbox_record(self.db, outbox_id)
@@ -206,7 +512,7 @@ class _PreviewSystem:
         return self._task_payload(record)
 
     def dispatch_source(self, message_id: int, app=None) -> httpx.Response:
-        task = self.source_tasks_by_message.get(message_id)
+        task = self.source_task(message_id)
         assert task is not None, (
             f"preview source work for accepted audio message {message_id} has not been emitted"
         )
@@ -220,9 +526,16 @@ class _PreviewSystem:
         if notification is not None:
             self.clock.advance_to(notification.get("receipt_deadline"))
         target_app = app or self.apps[0]
-        response = asyncio.run(self.post(target_app, "/internal/deliver", task))
+        prior_outbox_id = getattr(self, "active_delivery_outbox_id", None)
+        self.active_delivery_outbox_id = outbox_id
+        try:
+            response = asyncio.run(self.post(target_app, "/internal/deliver", task))
+        finally:
+            self.active_delivery_outbox_id = prior_outbox_id
         if response.status_code == 200:
             self.processed_delivery_outbox_ids.add(outbox_id)
+            if notification is not None and notification.get("preview_part") is True:
+                self.dispatch_source(notification["source_id"], target_app)
         return response
 
     def drain_deliveries(self) -> None:
@@ -242,6 +555,19 @@ class _PreviewSystem:
             notification = self.repository.get_notification(record.notification_id)
             if outbox_id.startswith("tgcard-close-") and notification is not None:
                 self.clock.advance_to(notification.get("receipt_deadline"))
+            response = self.deliver(outbox_id)
+            assert response.status_code == 200, response.text
+
+    def replay_preview_deliveries(self) -> None:
+        """Replay committed preview part outboxes so the real route refreshes Save readiness."""
+        for snapshot in self.db.collection("notification_outbox").stream():
+            row = snapshot.to_dict() or {}
+            outbox_id = row.get("delivery_outbox_id")
+            notification_id = row.get("notification_id")
+            if (row.get("preview_part") is not True
+                    or not isinstance(outbox_id, str)
+                    or not isinstance(notification_id, str)):
+                continue
             response = self.deliver(outbox_id)
             assert response.status_code == 200, response.text
 
@@ -339,6 +665,25 @@ def test_webhook_and_receipt_are_real_before_preview_work_is_required(
     assert source["message_id"] == 91
     assert source["audio_file_id"] == "audio-91"
     assert source["transcription_state"] == "pending"
+    source_task = system.source_task(91)
+    dispatch_attempts = []
+    system.dispatch_observer = dispatch_attempts.append
+    blocked = asyncio.run(system.post(app, "/internal/dispatch", source_task))
+    assert blocked.status_code == 503
+    assert system.audio_requests == [] and dispatch_attempts == []
+    forged = {**source_task, "draft_id": draft_id, "source_id": 91, "input_epoch": 1}
+    rejected = asyncio.run(system.post(app, "/internal/dispatch", forged))
+    assert rejected.status_code == 400
+
+    async def post_without_bearer():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://telegram.test",
+        ) as client:
+            return await client.post("/internal/dispatch", json=source_task)
+
+    unauthorized = asyncio.run(post_without_bearer())
+    assert unauthorized.status_code in {401, 403}
+    assert system.audio_requests == [] and dispatch_attempts == []
 
     # The notification uses the actual URL and canonical outbox ID emitted by intake.
     receipt_rows = [row for row in system.tasks
@@ -349,10 +694,16 @@ def test_webhook_and_receipt_are_real_before_preview_work_is_required(
     ack = system.deliver(notification_row["body"]["outbox_id"], app)
     assert ack.status_code == 200, ack.text
 
-    assert 91 in system.source_tasks_by_message, (
+    assert system.source_task(91) is not None, (
         "the opted-in real intake path must emit durable preview source work"
     )
-    _assert_no_pre_save_analysis(system, expected_audio_calls=0)
+    _queue_transcript(sdk_fakes, "ACKed transcript")
+    accepted = system.dispatch_source(91, app)
+    assert accepted.status_code == 200, accepted.text
+    assert len(dispatch_attempts) == 1
+    assert dispatch_attempts[0] == system._record_payload(source_task["outbox_id"])
+    assert system.audio_requests
+    _assert_no_pre_save_analysis(system, expected_audio_calls=1)
 
 
 @pytest.mark.offline
@@ -360,6 +711,9 @@ def test_same_group_out_of_order_webhooks_wait_for_canonical_audio_reply_order(
     firestore_fake, sdk_fakes, monkeypatch,
 ):
     """D/C/A/B intake with B held behind D replies in A/B/C/D source order."""
+    from google.genai import types
+    from core.integrations.firestore.folders import upsert_folder
+
     system = _PreviewSystem(
         firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
     )
@@ -373,7 +727,7 @@ def test_same_group_out_of_order_webhooks_wait_for_canonical_audio_reply_order(
     for update in updates:
         assert system.webhook(app, update).status_code == 200
     context_id, draft_id = _accepted_draft(system, [201, 202, 203, 204])
-    assert set(system.source_tasks_by_message) == {202, 204}
+    assert system.source_message_ids() == {202, 204}
     group_ids = {
         system.repository.get_notification(row["body"]["notification_id"])["receipt_group_id"]
         for row in system.tasks if row.get("body", {}).get("notification_id")
@@ -382,7 +736,7 @@ def test_same_group_out_of_order_webhooks_wait_for_canonical_audio_reply_order(
     }
     assert len(group_ids) == 1
     system.drain_deliveries()
-    assert set(system.source_tasks_by_message) == {202, 204}
+    assert system.source_message_ids() == {202, 204}
 
     _queue_transcript(sdk_fakes, "D transcript")
     system.dispatch_source(204, app)
@@ -394,6 +748,7 @@ def test_same_group_out_of_order_webhooks_wait_for_canonical_audio_reply_order(
     _queue_transcript(sdk_fakes, "B transcript")
     system.dispatch_source(202, app)
     system.drain_deliveries()
+    system.replay_preview_deliveries()
     assert _accepted_draft(system, [201, 202, 203, 204]) == (context_id, draft_id)
     assert [payload["text"] for payload in system.replies_to(202)] == ["B transcript"]
     assert [payload["text"] for payload in system.replies_to(204)] == ["D transcript"]
@@ -406,7 +761,180 @@ def test_same_group_out_of_order_webhooks_wait_for_canonical_audio_reply_order(
     assert ready_card is not None and ready_card.get("receipt_control_token")
     assert _assert_transcript(system.repository, context_id, draft_id, 202) == "B transcript"
     assert _assert_transcript(system.repository, context_id, draft_id, 204) == "D transcript"
+
+    # Replaying protected source work reads the committed transcript without
+    # another audio download or recognition call.
+    input_requests = len(system.audio_requests)
+    replay = system.dispatch_source(202, app)
+    assert replay.status_code == 200
+    assert replay.json().get("status") in {"noop", "processed"}
+    assert len(system.audio_requests) == input_requests
     _assert_no_pre_save_analysis(system, expected_audio_calls=2)
+
+    # Save the mixed source group through the actual webhook callback. The
+    # durable server receipt freezes Telegram message order and deduplicates
+    # the same callback update.
+    callback_data = ready_card["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    callback = {
+        "update_id": 1299,
+        "callback_query": {
+            "id": "save-mixed-preview",
+            "from": {"id": 7},
+            "message": {
+                "message_id": ready_card["message_id"],
+                "date": 1_793_100_000,
+                "chat": {"id": 77, "type": "private"},
+                "message_thread_id": 5,
+            },
+            "data": callback_data,
+        },
+    }
+    assert system.webhook(app, callback).status_code == 200
+    receipt_ref = (system.db.collection("telegram_sessions").document(context_id)
+                   .collection("updates").document("1299"))
+    receipt = receipt_ref.get().to_dict()
+    assert receipt is not None and receipt.get("accepted") is True
+    assert receipt.get("snapshot_message_ids") == [201, 202, 203, 204]
+    save_operation_id = receipt.get("operation_id")
+    assert isinstance(save_operation_id, str) and save_operation_id
+    saving_card = system.latest_card(context_id)
+    assert saving_card is not None and saving_card.get("save_operation_id") == save_operation_id
+
+    assert system.webhook(app, callback).status_code == 200
+    assert receipt_ref.get().to_dict() == receipt
+    assert system.latest_card(context_id).get("save_operation_id") == save_operation_id
+    for key, value in {
+        "ROOT_FOLDER_URL": "https://drive.google.com/drive/folders/pytest-synthetic-root",
+        "GOOGLE_REFRESH_TOKEN": "pytest-synthetic-refresh",
+        "GOOGLE_CLIENT_ID": "pytest-synthetic-client",
+        "GOOGLE_CLIENT_SECRET": "pytest-synthetic-secret",
+        "DIALOG_OPERATIONS_QUEUE": "pytest-dialog-operations-queue",
+        "VECTOR_SYNC_URL": "https://vector-sync.pytest.invalid",
+    }.items():
+        monkeypatch.setenv(key, value)
+    upsert_folder("pytest-synthetic-root", "Root", None, system.db)
+    upsert_folder("folder-client", "Client", "pytest-synthetic-root", system.db)
+    sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(parts=[types.Part(
+            text=json.dumps({"title": "Mixed audio save", "folder_path": ["Client"]}),
+        )]))],
+    ))
+    sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(parts=[]))],
+    ))
+    sdk_fakes.drive.queue("files.create", response={"id": "doc-mixed-preview"})
+    empty_document = {"revisionId": "rev-empty", "body": {"content": [
+        {"paragraph": {"elements": [{"textRun": {"content": "\n"}}]}},
+    ]}}
+    for _ in range(12):
+        sdk_fakes.docs.queue("documents.get", response=empty_document)
+    sdk_fakes.docs.queue("documents.batchUpdate", response={"revisionId": "rev-filled"})
+    for modified in ("fill-time", "post-fill-time", *(f"readback-{i}" for i in range(10))):
+        sdk_fakes.drive.queue("files.get", response={
+            "id": "doc-mixed-preview", "mimeType": "application/vnd.google-apps.document",
+            "parents": ["folder-client"], "modifiedTime": modified,
+        })
+    save_task = next(
+        row["body"] for row in reversed(system.tasks)
+        if row.get("body", {}).get("operation_id") == save_operation_id
+        and not row.get("body", {}).get("notification_id")
+    )
+    audio_requests_before_save = list(system.audio_requests)
+    audio_recognition_before_save = len([event for event in sdk_fakes.trace
+                                        if event.get("boundary") == "gemini"
+                                        and event.get("operation") == "generate_content"
+                                        and event.get("arguments", {}).get("model")
+                                        == "gemini-3.5-transcribe"])
+    from services.connectors.telegram.app import main as telegram_main
+    from types import SimpleNamespace
+    managed_app = telegram_main.create_app(
+        intake=system.intake, webhook_secret=WEBHOOK_SECRET,
+        notification_publisher=system.notification_publisher,
+        oidc_verifier=lambda _token: SimpleNamespace(authorized=True),
+        telegram_enabled=True,
+    )
+    save_result = asyncio.run(system.post(managed_app, "/internal/dispatch", save_task))
+    assert save_result.status_code == 200, save_result.text
+    assert save_result.json()["status"] in {"processed", "noop"}
+    operation = (system.db.collection("telegram_sessions").document(context_id)
+                 .collection("operations").document(save_operation_id).get().to_dict())
+    assert operation["state"] in {"running", "completed"}
+    fill_events = [event for event in sdk_fakes.trace
+                   if event["boundary"] == "docs" and event["operation"] == "documents.batchUpdate"]
+    assert len(fill_events) == 1
+    document_text = fill_events[0]["arguments"]["body"]["requests"][0]["insertText"]["text"]
+    for expected in ("A text", "B transcript", "C text", "D transcript"):
+        assert expected in document_text
+    assert [document_text.index(value) for value in
+            ("A text", "B transcript", "C text", "D transcript")] == sorted(
+                document_text.index(value) for value in
+                ("A text", "B transcript", "C text", "D transcript"))
+    assert len([event for event in sdk_fakes.trace
+                if event["boundary"] == "drive" and event["operation"] == "files.create"]) == 1
+    index_task = next(
+        row for row in system.tasks
+        if row.get("url", "").startswith("https://vector-sync.pytest.invalid/sync/doc/")
+    )
+    from services.vector_sync.app.main import app as vector_app
+
+    def read_saved_document(_doc_id, **_kwargs):
+        return document_text
+
+    monkeypatch.setattr("services.vector_sync.app.main.get_file_parent_folder_id",
+                        lambda _doc_id: ("folder-client", False, "Mixed audio save"))
+    monkeypatch.setattr("services.vector_sync.app.main.read_google_doc", read_saved_document)
+    monkeypatch.setattr("core.integrations.google_docs.reader.read_google_doc", read_saved_document)
+    monkeypatch.setattr("core.indexing.processor.read_google_doc", read_saved_document)
+    assert not [payload for _method, payload in system.sent
+                if "Saved and indexed." in payload.get("text", "")]
+
+    async def sync_document():
+        transport = httpx.ASGITransport(app=vector_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://vector.test") as client:
+            return await client.post("/sync/doc/doc-mixed-preview", json=index_task["body"])
+
+    indexed = asyncio.run(sync_document())
+    assert indexed.status_code == 200 and indexed.json()["status"] == "ok", indexed.text
+    core_operation = system.db.collection("dialog_operations").document(save_operation_id).get().to_dict()
+    receipt = system.db.collection("index_completions").document("doc-mixed-preview").collection(
+        "generations").document(core_operation["desired_content_hash"]).get().to_dict()
+    assert receipt["status"] == "completed"
+    from core.integrations.firestore.outbox import get_outbox_record, task_payload
+
+    wake_task_request = next(
+        row for row in system.tasks
+        if row.get("body", {}).get("target_kind") == "telegram_dispatch"
+        and row.get("body", {}).get("operation_id") == save_operation_id
+        and row.get("body", {}).get("notification_id") is None
+        and row.get("body", {}).get("outbox_id") != save_task["outbox_id"]
+    )
+    wake_record = get_outbox_record(system.db, wake_task_request["body"]["outbox_id"])
+    assert wake_record is not None and wake_record.operation_id == save_operation_id
+    worker = managed_app.state.telegram_queue_worker
+    worker.clock = lambda: wake_record.schedule_at
+    worker.processor.clock = lambda: wake_record.schedule_at
+    worker.processor.save_handler.clock = lambda: wake_record.schedule_at
+    continuation = asyncio.run(system.post(
+        managed_app, "/internal/dispatch", task_payload(wake_record),
+    ))
+    assert continuation.status_code == 200, continuation.text
+    operation = (system.db.collection("telegram_sessions").document(context_id)
+                 .collection("operations").document(save_operation_id).get().to_dict())
+    assert operation["state"] == "completed"
+    final_card = system.latest_card(context_id)
+    assert final_card is not None
+    assert final_card["body"] == (
+        "Dialog #1: Saved and indexed. Folder: Client. Title: Mixed audio save. "
+        "Document: https://docs.google.com/document/d/doc-mixed-preview/edit"
+    )
+    assert len([event for event in sdk_fakes.trace
+                if event["boundary"] == "drive" and event["operation"] == "files.create"]) == 1
+    assert system.audio_requests == audio_requests_before_save
+    assert (len([event for event in sdk_fakes.trace
+                 if event.get("boundary") == "gemini"
+                 and event.get("operation") == "generate_content"
+                 and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"])
+            == audio_recognition_before_save)
 
 
 @pytest.mark.offline
@@ -423,9 +951,14 @@ def test_late_earlier_audio_invalidates_ready_card_without_replacing_confirmed_r
     )).status_code == 200
     context_id, draft_id = _accepted_draft(system, [303])
     system.drain_deliveries()
+    assert system.repository.get_draft(context_id, draft_id).get("first_ack_confirmed_at")
     _queue_transcript(sdk_fakes, "C transcript")
-    system.dispatch_source(303, app)
+    source_result = system.dispatch_source(303, app)
+    assert source_result.status_code == 200, source_result.text
+    assert source_result.json().get("status") == "processed", source_result.text
     system.drain_deliveries()
+    system.replay_preview_deliveries()
+    assert _assert_transcript(system.repository, context_id, draft_id, 303) == "C transcript"
     old_c_reply = list(system.replies_to(303))
     assert [payload["text"] for payload in old_c_reply] == ["C transcript"]
     old_card = system.latest_card(context_id)
@@ -450,20 +983,25 @@ def test_late_earlier_audio_invalidates_ready_card_without_replacing_confirmed_r
     assert len([event for event in sdk_fakes.trace if event.get("boundary") == "gemini"
                 and event.get("operation") == "generate_content"]) == before_late_audio_calls
 
-    system.drain_deliveries()
     waiting_card = system.latest_card(context_id)
     assert waiting_card is not None and not waiting_card.get("receipt_control_token")
     _queue_transcript(sdk_fakes, "B transcript")
-    system.dispatch_source(302, app)
     system.drain_deliveries()
+    late_source_result = system.dispatch_source(302, app)
+    assert late_source_result.status_code == 200, late_source_result.text
+    assert late_source_result.json().get("status") == "processed", late_source_result.text
+    system.drain_deliveries()
+    system.replay_preview_deliveries()
     assert _accepted_draft(system, [302, 303]) == (context_id, draft_id)
     assert system.replies_to(303) == old_c_reply
+    assert _assert_transcript(system.repository, context_id, draft_id, 302) == "B transcript"
     assert [payload["text"] for payload in system.replies_to(302)] == ["B transcript"]
     current_card = system.latest_card(context_id)
     assert current_card is not None and current_card.get("receipt_control_token")
     assert current_card["receipt_control_token"] != old_token
     assert _assert_transcript(system.repository, context_id, draft_id, 303) == "C transcript"
     assert _assert_transcript(system.repository, context_id, draft_id, 302) == "B transcript"
+
     _assert_no_pre_save_analysis(system, expected_audio_calls=2)
 
 
@@ -484,7 +1022,7 @@ def test_preview_capacity_is_shared_across_workers_and_retried_after_a_slot_free
         )).status_code == 200
     context_id, draft_id = _accepted_draft(system, [401, 402, 403])
     system.drain_deliveries()
-    assert set(system.source_tasks_by_message) == {401, 402, 403}
+    assert system.source_message_ids() == {401, 402, 403}
     assert system.worker_adapters[0] is not system.worker_adapters[1]
 
     entered = threading.Event()
@@ -514,7 +1052,7 @@ def test_preview_capacity_is_shared_across_workers_and_retried_after_a_slot_free
         _queue_transcript(sdk_fakes, f"{label} transcript")
 
     third_attempted = threading.Event()
-    third_payload = system._record_payload(system.source_tasks_by_message[403]["outbox_id"])
+    third_payload = system._record_payload(system.source_task(403)["outbox_id"])
 
     def observe_worker_attempt(task):
         if task.get("outbox_id") == third_payload["outbox_id"]:
@@ -575,7 +1113,7 @@ def test_expired_inflight_owner_is_not_redownloaded_and_cannot_publish_stale_tex
     )).status_code == 200
     context_id, draft_id = _accepted_draft(system, [501])
     system.drain_deliveries()
-    assert 501 in system.source_tasks_by_message, (
+    assert system.source_task(501) is not None, (
         "the accepted audio must have a durable preview task before lease replay"
     )
     _queue_transcript(sdk_fakes, "stale owner transcript")

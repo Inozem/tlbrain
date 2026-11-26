@@ -1547,6 +1547,24 @@ def test_retry_preview_uses_only_unconfirmed_parts_and_a_separate_bounded_round(
     }
     callback_task_start = len(system.tasks)
     assert system.webhook(app, callback).status_code == 200
+    assert getattr(system, "retry_result", None) is not None
+    assert system.retry_result.accepted
+    from services.connectors.telegram.repository._notifications.preview import (
+        _preview_retry_action_doc_id,
+    )
+    action = (system.db.collection("telegram_audio_preview_actions")
+              .document(_preview_retry_action_doc_id(system.retry_result.operation_id))
+              .get().to_dict())
+    retry_notification = system.repository.get_notification(action["notification_ids"][0])
+    old_outbox_id = retry_notification["delivery_outbox_id"]
+    sent_before_stale_outbox = len([payload for method, payload in system.sent
+                                    if method == "sendMessage"
+                                    and payload.get("reply_parameters")])
+    stale_delivery = system.deliver(old_outbox_id, app)
+    assert stale_delivery.status_code in {200, 503}
+    assert (len([payload for method, payload in system.sent
+                 if method == "sendMessage" and payload.get("reply_parameters")])
+            == sent_before_stale_outbox)
     _drive_preview_dispatches(system, app, callback_task_start)
     assert "Save" not in repr(system.latest_card(context_id).get("reply_markup"))
     pending_observations = []
