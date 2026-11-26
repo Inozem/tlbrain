@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from datetime import timedelta
 import hashlib
 import secrets
 from typing import Any, Mapping
@@ -24,6 +25,8 @@ from services.connectors.telegram.repository._common import (
 
 
 AUDIO_RECOVERY_REQUESTS = "telegram_audio_recovery_requests"
+AUDIO_RECOVERY_CONTROLS = "telegram_audio_recovery_controls"
+AUDIO_RECOVERY_FORWARD_TASKS = "telegram_audio_recovery_forward_tasks"
 
 
 def _stable_id(prefix: str, *parts: Any) -> str:
@@ -122,6 +125,21 @@ def _notification_markup(token: str, button: str) -> dict[str, Any]:
     }]]}
 
 
+def _recovery_callback_button(markup: Any, token: str, label: str) -> bool:
+    if not isinstance(markup, Mapping):
+        return False
+    keyboard = markup.get("inline_keyboard")
+    if not isinstance(keyboard, list):
+        return False
+    expected_data = f"ar:{token}"
+    return any(
+        isinstance(button, Mapping)
+        and button.get("callback_data") == expected_data
+        and button.get("text") == label
+        for row in keyboard if isinstance(row, list) for button in row
+    )
+
+
 class _TelegramAudioRecoveryMixin:
     """Own transactional lease-check recovery and durable request prompts."""
 
@@ -141,6 +159,769 @@ class _TelegramAudioRecoveryMixin:
     def audio_recovery_request_outbox_ids(self, request_id: str) -> tuple[str, ...]:
         """Public bounded lookup used to repair the request's same outbox task."""
         return self._request_outbox_ids(_identifier(request_id, "request_id"))
+
+    def accept_audio_recovery_callback(
+        self, update_id: int, *, callback_id: str, control_token: str, user_id: int,
+        chat_id: int, thread_id: int | None, message_id: int, bot_id: int | None,
+        markup: Any, now: datetime,
+    ) -> dict[str, Any]:
+        """Bind one visible recovery button to one durable forward action."""
+        update_id = _integer(update_id, "update_id")
+        user_id = _integer(user_id, "user_id", minimum=1)
+        chat_id = _integer(chat_id, "chat_id", minimum=1)
+        message_id = _integer(message_id, "message_id", minimum=1)
+        if (not isinstance(callback_id, str) or not callback_id or len(callback_id) > 256
+                or not isinstance(control_token, str) or not 1 <= len(control_token.encode()) <= 64):
+            return {"accepted": False}
+        now = _aware(now, "now")
+        control_ref = self.client.collection(AUDIO_RECOVERY_CONTROLS).document(control_token)
+        control_snap = control_ref.get()
+        control = control_snap.to_dict() or {} if control_snap.exists else {}
+        request_id = control.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            return {"accepted": False}
+        request_ref = self.client.collection(AUDIO_RECOVERY_REQUESTS).document(request_id)
+        notification_ref = self.client.collection(NOTIFICATIONS).document(
+            control.get("notification_id", "_missing"),
+        )
+        context_id, draft_id = control.get("context_id"), control.get("draft_id")
+        source_id, epoch = control.get("source_id"), control.get("input_epoch")
+        if (not isinstance(context_id, str) or not isinstance(draft_id, str)
+                or type(source_id) is not int or type(epoch) is not int):
+            return {"accepted": False}
+        draft_ref, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+        context_ref = self.client.collection(SESSIONS).document(context_id)
+        outbox_id = _stable_id("tgaudioforward-", request_id, update_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> dict[str, Any]:
+            request_snap = request_ref.get(transaction=transaction)
+            notification_snap = notification_ref.get(transaction=transaction)
+            draft_snap = draft_ref.get(transaction=transaction)
+            source_snap = source_ref.get(transaction=transaction)
+            context_snap = context_ref.get(transaction=transaction)
+            if not all(snap.exists for snap in (
+                request_snap, notification_snap, draft_snap, source_snap, context_snap,
+            )):
+                return {"accepted": False}
+            request = request_snap.to_dict() or {}
+            notification = notification_snap.to_dict() or {}
+            draft, source = draft_snap.to_dict() or {}, source_snap.to_dict() or {}
+            context = context_snap.to_dict() or {}
+            binding = request.get("source_binding")
+            binding = binding if isinstance(binding, Mapping) else {}
+            kind = request.get("kind")
+            expected_button = "Resend audio" if kind == "awaiting_resend" else "Retry transcription"
+            valid_markup = _recovery_callback_button(markup, control_token, expected_button)
+            confirmed_id = notification.get("message_id")
+            sent = notification.get("state") == "delivered" and type(confirmed_id) is int
+            send_evidence = notification.get("recovery_send_evidence")
+            has_dispatch_evidence = isinstance(send_evidence, list) and any(
+                isinstance(entry, Mapping)
+                and entry.get("request_id") == request_id
+                and isinstance(entry.get("attempt_id"), str)
+                and type(entry.get("revision")) is int
+                and isinstance(entry.get("dispatched_at"), datetime)
+                for entry in send_evidence
+            )
+            lost_receipt = (
+                has_dispatch_evidence and notification.get("message_id") is None
+                and notification.get("state") in {
+                    "sending", "retry", "delivery_unknown", "failed",
+                }
+            )
+            proof = (
+                lost_receipt and bot_id is not None and type(bot_id) is int
+                and valid_markup and markup.get("_from_id") == bot_id
+                and markup.get("_from_is_bot") is True
+            )
+            if (request.get("accepted_update_id") == update_id
+                    and request.get("callback_id") == callback_id
+                    and request.get("control_token") == control_token
+                    and request.get("request_id") == request_id
+                    and request.get("context_id") == context_id
+                    and request.get("draft_id") == draft_id
+                    and request.get("source_id") == source_id
+                    and request.get("input_epoch") == epoch
+                    and request.get("state") in {"forwarding", "accepted", "awaiting_manual"}
+                    and request.get("confirmed_notification_message_id") == message_id
+                    and binding.get("chat_id") == chat_id
+                    and binding.get("thread_id") == thread_id
+                    and binding.get("owner_user_id") == user_id
+                    and context.get("chat_id") == chat_id
+                    and context.get("thread_id") == thread_id
+                    and draft.get("draft_id") == draft_id
+                    and draft.get("state") == "collecting"
+                    and source.get("message_id") == source_id
+                    and source.get("intake_user_id") == user_id):
+                stage = request.get("forward_stage")
+                if (stage in {"reserved", "dispatched"}
+                        and source.get("input_epoch") != (
+                            request.get("accepted_epoch")
+                            if request.get("local_input_reuse_abandoned") is True else epoch
+                        )):
+                    return {"accepted": False}
+                if (stage == "confirmed"
+                        and (type(request.get("accepted_epoch")) is not int
+                             or source.get("input_epoch") != request.get("accepted_epoch"))):
+                    return {"accepted": False}
+                repair_id = (
+                    request.get("forward_outbox_id") if stage in {"reserved", "dispatched"}
+                    else request.get("source_work_outbox_id") if stage == "confirmed"
+                    else request.get("manual_notification_outbox_id")
+                    if stage in {"unknown", "failed", "known_invalid"} else None
+                )
+                return {"accepted": isinstance(repair_id, str), "context_id": context_id,
+                        "outbox_id": repair_id, "request_id": request_id}
+            if (request.get("request_id") != request_id
+                    or request.get("control_token") != control_token
+                    or request.get("state") != "waiting"
+                    or request.get("context_id") != context_id
+                    or request.get("draft_id") != draft_id
+                    or request.get("source_id") != source_id
+                    or request.get("input_epoch") != epoch
+                    or notification.get("audio_recovery_request_id") != request_id
+                    or notification.get("context_id") != context_id
+                    or notification.get("draft_id") != draft_id
+                    or notification.get("source_id") != source_id
+                    or notification.get("input_epoch") != epoch
+                    or binding.get("chat_id") != chat_id
+                    or binding.get("thread_id") != thread_id
+                    or binding.get("owner_user_id") != user_id
+                    or context.get("chat_id") != chat_id
+                    or context.get("thread_id") != thread_id
+                    or draft.get("draft_id") != draft_id or draft.get("state") != "collecting"
+                    or source.get("message_id") != source_id
+                    or source.get("input_epoch") != epoch
+                    or source_id not in draft.get("ordered_message_ids", ())
+                    or (not sent and not proof)
+                    or (sent and confirmed_id != message_id)
+                    or (proof and markup.get("_message_id") != message_id)
+                    or source.get("intake_user_id") != user_id):
+                return {"accepted": False}
+            if type(confirmed_id) is int and confirmed_id != message_id:
+                return {"accepted": False}
+            if kind == "awaiting_resend":
+                if source.get("audio_input_state") != "awaiting_resend":
+                    return {"accepted": False}
+            elif (kind == "retry_transcription"
+                  and (source.get("transcription_state") != "failed"
+                       or _text_checkpoint_state(
+                           self.client, transaction, source, context_id=context_id,
+                           draft_id=draft_id, source_id=source_id, input_epoch=epoch,
+                       ) != "absent")):
+                return {"accepted": False}
+            prepared = prepare_outbox_record_in_transaction(
+                self.client, transaction, outbox_id,
+                target_kind=OutboxTargetKind.TELEGRAM_DISPATCH, generation=1,
+                schedule_at=now, now=now, context_id=context_id,
+            )
+            request.update({
+                "state": "forwarding", "accepted_update_id": update_id,
+                "callback_id": callback_id,
+                "confirmed_notification_message_id": message_id,
+                "forward_stage": "reserved", "forward_outbox_id": outbox_id,
+                "updated_at": now,
+            })
+            if proof and confirmed_id is None:
+                notification.update({"message_id": message_id, "delivered_at": now,
+                                     "state": "delivered", "delivery_unknown": False,
+                                     "unknown_send_outcome": False,
+                                     "in_flight_attempt_id": None,
+                                     "attempt_expires_at": None,
+                                     "last_outcome": "callback_confirmed"})
+                request["notification_message_id"] = message_id
+                transaction.set(notification_ref, notification)
+            transaction.set(request_ref, request)
+            transaction.set(
+                self.client.collection(AUDIO_RECOVERY_FORWARD_TASKS).document(outbox_id),
+                {"outbox_id": outbox_id, "request_id": request_id},
+            )
+            write_prepared_outbox_record(transaction, prepared)
+            return {"accepted": True, "context_id": context_id,
+                    "outbox_id": outbox_id, "request_id": request_id}
+
+        return _txn(self.client.transaction(max_attempts=5))
+
+    def get_audio_recovery_forward_task(self, outbox_id: str) -> dict[str, Any] | None:
+        outbox_id = _identifier(outbox_id, "outbox_id")
+        snap = self.client.collection(AUDIO_RECOVERY_FORWARD_TASKS).document(outbox_id).get()
+        return snap.to_dict() if snap.exists else None
+
+    def record_audio_recovery_notification_dispatch(
+        self, notification_id: str, *, attempt_id: str, revision: int, now: datetime,
+    ) -> bool:
+        """Record positive send authority immediately before a recovery prompt RPC."""
+        notification_id = _identifier(notification_id, "notification_id")
+        attempt_id = _identifier(attempt_id, "attempt_id")
+        revision = _integer(revision, "revision", minimum=1)
+        now = _aware(now, "now")
+        ref = self.client.collection(NOTIFICATIONS).document(notification_id)
+        @firestore.transactional
+        def _txn(transaction: Any) -> bool:
+            snap = ref.get(transaction=transaction)
+            if not snap.exists:
+                return False
+            row = snap.to_dict() or {}
+            request_id = row.get("audio_recovery_request_id")
+            if (not isinstance(request_id, str) or not request_id
+                    or row.get("message_id") is not None
+                    or row.get("state") != "sending"
+                    or row.get("in_flight_attempt_id") != attempt_id
+                    or row.get("attempt_revision") != revision):
+                return False
+            evidence = row.get("recovery_send_evidence")
+            evidence = list(evidence) if isinstance(evidence, list) else []
+            evidence = [entry for entry in evidence if not (
+                isinstance(entry, Mapping) and entry.get("attempt_id") == attempt_id
+            )]
+            evidence.append({"request_id": request_id, "attempt_id": attempt_id,
+                             "revision": revision, "dispatched_at": now})
+            row["recovery_send_evidence"] = evidence[-3:]
+            row["recovery_rpc_dispatched_at"] = now
+            transaction.set(ref, row)
+            return True
+        return _txn(self.client.transaction(max_attempts=5))
+
+    def reserve_audio_recovery_local_fallback(
+        self, context_id: str, draft_id: str, source_id: int, input_epoch: int, *, now: datetime,
+    ) -> str | None:
+        """Use the accepted Retry action for one forward if its local bytes vanished."""
+        context_id = _identifier(context_id, "context_id")
+        draft_id = _identifier(draft_id, "draft_id")
+        source_id = _integer(source_id, "source_id", minimum=1)
+        input_epoch = _integer(input_epoch, "input_epoch", minimum=1)
+        now = _aware(now, "now")
+        draft_ref, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> str | None:
+            draft_snap = draft_ref.get(transaction=transaction)
+            source_snap = source_ref.get(transaction=transaction)
+            if not draft_snap.exists or not source_snap.exists:
+                return None
+            draft, source = draft_snap.to_dict() or {}, source_snap.to_dict() or {}
+            request_id = source.get("audio_recovery_request_id")
+            if not isinstance(request_id, str) or not request_id:
+                return None
+            request_ref = self.client.collection(AUDIO_RECOVERY_REQUESTS).document(request_id)
+            request_snap = request_ref.get(transaction=transaction)
+            if not request_snap.exists:
+                return None
+            request = request_snap.to_dict() or {}
+            authorization = source.get("audio_local_retry_authorization")
+            authorization = authorization if isinstance(authorization, Mapping) else {}
+            expected_fallback_id = _stable_id(
+                "tgaudioforwardlocal-", request_id, request.get("accepted_update_id"),
+            )
+            if (request.get("local_input_reuse_abandoned") is True
+                    and request.get("state") == "forwarding"
+                    and request.get("forward_stage") in {"reserved", "dispatched"}
+                    and request.get("forward_outbox_id") == expected_fallback_id
+                    and source.get("audio_local_retry_forwarding_request_id") == request_id
+                    and source.get("input_epoch") == input_epoch):
+                return expected_fallback_id
+            if (draft.get("draft_id") != draft_id or draft.get("state") != "collecting"
+                    or draft.get("audio_preview_version") != 1
+                    or source.get("message_id") != source_id
+                    or source.get("input_epoch") != input_epoch
+                    or source.get("input_started_epoch") == input_epoch
+                    or isinstance(source.get("input_started_at"), datetime)
+                    or request.get("request_id") != request_id
+                    or request.get("kind") != "retry_transcription"
+                    or request.get("state") != "accepted"
+                    or request.get("forward_stage") != "confirmed"
+                    or request.get("accepted_epoch") != input_epoch
+                    or not isinstance(request.get("source_work_outbox_id"), str)
+                    or authorization.get("to_epoch") != input_epoch
+                    or type(authorization.get("from_epoch")) is not int
+                    or authorization.get("from_epoch") >= input_epoch
+                    or type(authorization.get("carrier_message_id")) is not int
+                    or not isinstance(authorization.get("file_id"), str)
+                    or not authorization.get("file_id")
+                    or not isinstance(authorization.get("file_unique_id"), str)
+                    or not authorization.get("file_unique_id")
+                    or authorization.get("carrier_message_id") != (
+                        source.get("latest_input_message_id") or source_id
+                    )
+                    or authorization.get("file_id") != (
+                        source.get("latest_input_file_id") or source.get("audio_file_id")
+                    )
+                    or authorization.get("file_unique_id") != (
+                        source.get("latest_input_file_unique_id")
+                        or source.get("audio_file_unique_id")
+                    )
+                    or source_id not in draft.get("ordered_message_ids", ())
+                    or _text_checkpoint_state(
+                        self.client, transaction, source, context_id=context_id,
+                        draft_id=draft_id, source_id=source_id, input_epoch=input_epoch,
+                    ) != "absent"):
+                return None
+            processing = _processing(source)
+            slot_id = processing.get("slot_id")
+            slot_ref = _slot_ref(self.client, slot_id) if isinstance(slot_id, str) else None
+            slot_snap = slot_ref.get(transaction=transaction) if slot_ref is not None else None
+            expiry, deadline = processing.get("expires_at"), processing.get("rpc_deadline_at")
+            if (processing.get("owner") is not None
+                    and ((isinstance(expiry, datetime) and expiry > now)
+                         or (isinstance(deadline, datetime) and deadline > now))):
+                return None
+            slot = slot_snap.to_dict() or {} if slot_snap is not None and slot_snap.exists else {}
+            slot_expiry, slot_deadline = slot.get("lease_expires_at"), slot.get("rpc_deadline_at")
+            slot_matches_source = bool(
+                slot.get("context_id") == context_id
+                and slot.get("draft_id") == draft_id
+                and slot.get("source_id") == source_id
+                and slot.get("input_epoch") == input_epoch
+                and processing.get("owner") is not None
+                and slot.get("owner") == processing.get("owner")
+                and slot.get("fence") == processing.get("fence")
+            )
+            if (slot_matches_source
+                    and ((isinstance(slot_expiry, datetime) and slot_expiry > now)
+                         or (isinstance(slot_deadline, datetime) and slot_deadline > now))):
+                return None
+            update_id = request.get("accepted_update_id")
+            if type(update_id) is not int:
+                return None
+            fallback_outbox_id = _stable_id(
+                "tgaudioforwardlocal-", request_id, update_id,
+            )
+            task_ref = self.client.collection(OUTBOX_COLLECTION).document(fallback_outbox_id)
+            metadata_ref = self.client.collection(AUDIO_RECOVERY_FORWARD_TASKS).document(
+                fallback_outbox_id,
+            )
+            task_snap = task_ref.get(transaction=transaction)
+            metadata_snap = metadata_ref.get(transaction=transaction)
+            if task_snap.exists or metadata_snap.exists:
+                return fallback_outbox_id if task_snap.exists and metadata_snap.exists else None
+            prepared = prepare_outbox_record_in_transaction(
+                self.client, transaction, fallback_outbox_id,
+                target_kind=OutboxTargetKind.TELEGRAM_DISPATCH, generation=1,
+                schedule_at=now, now=now, context_id=context_id,
+            )
+            request.update({
+                "state": "forwarding", "forward_stage": "reserved",
+                "forward_outbox_id": fallback_outbox_id,
+                "local_input_reuse_abandoned": True, "updated_at": now,
+            })
+            processing.update({
+                "owner": None, "expires_at": None, "rpc_deadline_at": None,
+                "lease_check_outbox_id": None, "active_attempt_id": None,
+                "fence": _integer(processing.get("fence", 0), "fence") + 1,
+            })
+            source["audio_processing"] = processing
+            source["audio_local_retry_forwarding_request_id"] = request_id
+            transaction.set(request_ref, request)
+            transaction.set(source_ref, source)
+            if slot_matches_source and slot_ref is not None and slot_snap is not None:
+                transaction.set(slot_ref, {"slot_id": slot_id, "released_at": now})
+            transaction.set(metadata_ref, {
+                "outbox_id": fallback_outbox_id, "request_id": request_id,
+            })
+            write_prepared_outbox_record(transaction, prepared)
+            return fallback_outbox_id
+
+        return _txn(self.client.transaction(max_attempts=5))
+
+    def _prepare_manual_fallback_in_transaction(
+        self, transaction: Any, request: dict[str, Any], *, reason: str, now: datetime,
+    ) -> str:
+        """Create or reuse the one durable manual-input notification for a request."""
+        request_id = request["request_id"]
+        context_id = request["context_id"]
+        context_ref = self.client.collection(SESSIONS).document(context_id)
+        context_snap = context_ref.get(transaction=transaction)
+        context = context_snap.to_dict() or {} if context_snap.exists else {}
+        local_source_ref = None
+        local_source = None
+        if request.get("local_input_reuse_abandoned") is True:
+            local_source_ref = _source_refs(
+                self.client, context_id, request["draft_id"], request["source_id"],
+            )[1]
+            local_source_snap = local_source_ref.get(transaction=transaction)
+            local_source = local_source_snap.to_dict() or {} if local_source_snap.exists else None
+        binding = request.get("source_binding")
+        binding = binding if isinstance(binding, Mapping) else {}
+        bodies = {
+            "unavailable": (
+                "Telegram could not access the original audio. Please send the audio again "
+                "as a reply to this request. Its original time and position will be preserved."
+            ),
+            "unconfirmed": (
+                "Telegram could not confirm whether the original audio was forwarded. "
+                "Please send the audio again as a reply to this request. Its original time "
+                "and position will be preserved."
+            ),
+            "known_invalid": (
+                "This audio could not be used. Please send suitable audio as a reply to this "
+                "request. Its original time and position will be preserved."
+            ),
+        }
+        body = bodies.get(reason, bodies["unconfirmed"])
+        notification_id = _stable_id("tgaudiorecoverymanual-", request_id, reason)
+        outbox_id = _stable_id("tgaudiorecoverymanualtask-", request_id, reason)
+        notification_ref = self.client.collection(NOTIFICATIONS).document(notification_id)
+        existing = notification_ref.get(transaction=transaction)
+        row = self.prepare_notification_in_transaction(
+            notification_id, context_id=context_id, kind="error", body=body, now=now,
+            dialog_number=request.get("dialog_number"), context_data=context,
+            existing_data=existing.to_dict() or {} if existing.exists else None,
+        )
+        prepared = prepare_outbox_record_in_transaction(
+            self.client, transaction, outbox_id,
+            target_kind=OutboxTargetKind.TELEGRAM_DISPATCH, generation=1,
+            schedule_at=now, now=now, context_id=context_id,
+            notification_id=notification_id,
+        )
+        if not existing.exists:
+            row.update({
+                "audio_recovery_request_id": request_id,
+                "audio_recovery_kind": request.get("kind"),
+                "recovery_reply_to_message_id": request.get("confirmed_notification_message_id"),
+                "recovery_fallback_body": (
+                    f"{body} Reply with suitable audio to continue recovery."
+                ),
+                "recovery_reply_target_missing": False,
+                "recovery_source_binding": dict(binding),
+            })
+            transaction.set(notification_ref, row)
+        if (local_source_ref is not None and isinstance(local_source, dict)
+                and local_source.get("input_epoch") == request.get("accepted_epoch")):
+            processing = _processing(local_source)
+            processing.update({
+                "stage": "awaiting_resend", "owner": None, "expires_at": None,
+                "rpc_deadline_at": None, "lease_check_outbox_id": None,
+                "active_attempt_id": None,
+                "fence": _integer(processing.get("fence", 0), "fence") + 1,
+            })
+            local_source.update({
+                "audio_input_state": "awaiting_resend",
+                "audio_processing": processing,
+            })
+            local_source.pop("audio_local_retry_authorization", None)
+            local_source.pop("audio_local_retry_forwarding_request_id", None)
+            transaction.set(local_source_ref, local_source)
+        write_prepared_outbox_record(transaction, prepared)
+        request.update({"state": "awaiting_manual", "manual_fallback": True,
+                        "manual_reason": reason, "manual_notification_id": notification_id,
+                        "manual_notification_outbox_id": outbox_id})
+        return outbox_id
+
+    def begin_audio_recovery_forward(
+        self, request_id: str, outbox_id: str, *, now: datetime,
+    ) -> dict[str, Any]:
+        """Validate and claim the only forward RPC for the accepted callback task."""
+        request_id = _identifier(request_id, "request_id")
+        outbox_id = _identifier(outbox_id, "outbox_id")
+        now = _aware(now, "now")
+        request_ref = self.client.collection(AUDIO_RECOVERY_REQUESTS).document(request_id)
+        forward_meta_ref = self.client.collection(AUDIO_RECOVERY_FORWARD_TASKS).document(outbox_id)
+        task_ref = self.client.collection(OUTBOX_COLLECTION).document(outbox_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> dict[str, Any]:
+            request_snap = request_ref.get(transaction=transaction)
+            metadata_snap = forward_meta_ref.get(transaction=transaction)
+            task_snap = task_ref.get(transaction=transaction)
+            if not request_snap.exists or not metadata_snap.exists or not task_snap.exists:
+                return {"status": "stale"}
+            request = request_snap.to_dict() or {}
+            metadata = metadata_snap.to_dict() or {}
+            task = task_snap.to_dict() or {}
+            update_id = request.get("accepted_update_id")
+            expected_outbox_ids = (
+                {_stable_id("tgaudioforward-", request_id, update_id)}
+                if type(update_id) is int else set()
+            )
+            if request.get("local_input_reuse_abandoned") is True and type(update_id) is int:
+                expected_outbox_ids.add(
+                    _stable_id("tgaudioforwardlocal-", request_id, update_id),
+                )
+            context_id, draft_id = request.get("context_id"), request.get("draft_id")
+            source_id, epoch = request.get("source_id"), request.get("input_epoch")
+            active_epoch = (request.get("accepted_epoch")
+                            if request.get("local_input_reuse_abandoned") is True else epoch)
+            if (request.get("request_id") != request_id
+                    or request.get("kind") not in {"awaiting_resend", "retry_transcription"}
+                    or request.get("state") not in {"forwarding", "accepted", "awaiting_manual"}
+                    or request.get("forward_outbox_id") != outbox_id
+                    or outbox_id not in expected_outbox_ids
+                    or metadata != {"outbox_id": outbox_id, "request_id": request_id}
+                    or task.get("outbox_id") != outbox_id
+                    or task.get("target_kind") != OutboxTargetKind.TELEGRAM_DISPATCH.value
+                    or task.get("generation") != 1 or task.get("context_id") != context_id
+                    or task.get("operation_id") is not None
+                    or task.get("notification_id") is not None
+                    or not isinstance(context_id, str) or not isinstance(draft_id, str)
+                    or type(source_id) is not int or type(epoch) is not int
+                    or type(active_epoch) is not int):
+                return {"status": "stale"}
+            stage = request.get("forward_stage")
+            if stage == "confirmed":
+                if (request.get("state") != "accepted"
+                        or type(request.get("accepted_epoch")) is not int
+                        or type(source_id) is not int or type(epoch) is not int):
+                    return {"status": "stale"}
+                return {"status": "confirmed", "request": request,
+                        "outbox_id": request.get("source_work_outbox_id")}
+            if stage in {"unknown", "failed", "known_invalid"}:
+                if request.get("state") != "awaiting_manual":
+                    return {"status": "stale"}
+                return {"status": stage, "request": request,
+                        "outbox_id": request.get("manual_notification_outbox_id")}
+            draft_ref, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+            draft_snap = draft_ref.get(transaction=transaction)
+            source_snap = source_ref.get(transaction=transaction)
+            if not draft_snap.exists or not source_snap.exists:
+                return {"status": "stale"}
+            draft, source = draft_snap.to_dict() or {}, source_snap.to_dict() or {}
+            if (request.get("state") != "forwarding"
+                    or draft.get("draft_id") != draft_id or draft.get("state") != "collecting"
+                    or draft.get("audio_preview_version") != 1
+                    or source.get("message_id") != source_id
+                    or source.get("input_epoch") != active_epoch
+                    or (request.get("local_input_reuse_abandoned") is True
+                        and source.get("audio_local_retry_forwarding_request_id") != request_id)
+                    or source_id not in draft.get("ordered_message_ids", ())
+                    or (request.get("kind") == "awaiting_resend"
+                        and source.get("audio_input_state") != "awaiting_resend")
+                    or (request.get("kind") == "retry_transcription"
+                        and request.get("local_input_reuse_abandoned") is not True
+                        and source.get("transcription_state") != "failed")
+                    or _text_checkpoint_state(
+                        self.client, transaction, source, context_id=context_id,
+                        draft_id=draft_id, source_id=source_id, input_epoch=active_epoch,
+                    ) != "absent"):
+                return {"status": "stale"}
+            if stage == "dispatched":
+                deadline = request.get("forward_deadline_at")
+                if not isinstance(deadline, datetime) or deadline > now:
+                    return {"status": "in_flight"}
+                manual_outbox = self._prepare_manual_fallback_in_transaction(
+                    transaction, request, reason="unconfirmed", now=now,
+                )
+                request.update({"forward_stage": "unknown", "forward_settled_at": now,
+                                "updated_at": now})
+                transaction.set(request_ref, request)
+                return {"status": "unknown", "request": request,
+                        "outbox_id": manual_outbox}
+            if stage != "reserved":
+                return {"status": "stale"}
+            request.update({
+                "forward_stage": "dispatched", "forward_started_at": now,
+                "forward_deadline_at": now + timedelta(seconds=180),
+                "forward_dispatch_evidence": {
+                    "outbox_id": outbox_id,
+                    "attempt_id": _stable_id("tgaudioforwardattempt-", request_id, outbox_id),
+                    "dispatched_at": now,
+                },
+                "updated_at": now,
+            })
+            transaction.set(request_ref, request)
+            return {"status": "dispatch", "request": request}
+
+        return _txn(self.client.transaction(max_attempts=5))
+
+    def settle_audio_recovery_forward(
+        self, request_id: str, *, outcome: str, carrier: Mapping[str, Any] | None,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Persist a forward result once and enqueue source work for its new epoch."""
+        if outcome not in {"confirmed", "local", "failed", "unknown", "known_invalid"}:
+            raise ValueError("forward outcome is invalid")
+        if outcome == "confirmed" and not isinstance(carrier, Mapping):
+            outcome = "failed"
+        request_id = _identifier(request_id, "request_id")
+        now = _aware(now, "now")
+        request_ref = self.client.collection(AUDIO_RECOVERY_REQUESTS).document(request_id)
+        request_snapshot = request_ref.get()
+        request = request_snapshot.to_dict() or {} if request_snapshot.exists else {}
+        context_id, draft_id, source_id = (
+            request.get("context_id"), request.get("draft_id"), request.get("source_id"),
+        )
+        if (not isinstance(context_id, str) or not isinstance(draft_id, str)
+                or type(source_id) is not int):
+            return {"status": "stale"}
+        epoch = request.get("input_epoch")
+        if type(epoch) is not int:
+            return {"status": "stale"}
+        draft_ref, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+        @firestore.transactional
+        def _txn(transaction: Any) -> dict[str, Any]:
+            request_snap = request_ref.get(transaction=transaction)
+            draft_snap = draft_ref.get(transaction=transaction)
+            source_snap = source_ref.get(transaction=transaction)
+            if not request_snap.exists or not draft_snap.exists or not source_snap.exists:
+                return {"status": "stale"}
+            request_row = request_snap.to_dict() or {}
+            draft, source = draft_snap.to_dict() or {}, source_snap.to_dict() or {}
+            stage = request_row.get("forward_stage")
+            active_epoch = (request_row.get("accepted_epoch")
+                            if request_row.get("local_input_reuse_abandoned") is True
+                            else epoch)
+            if stage not in {"dispatched", "unknown"}:
+                return {"status": request_row.get("forward_stage", "stale")}
+            if (request_row.get("kind") not in {"awaiting_resend", "retry_transcription"}
+                    or (stage == "dispatched" and request_row.get("state") != "forwarding")
+                    or (stage == "unknown" and request_row.get("state") != "awaiting_manual")):
+                return {"status": "stale"}
+            dispatch_evidence = request_row.get("forward_dispatch_evidence")
+            if (not isinstance(dispatch_evidence, Mapping)
+                    or dispatch_evidence.get("outbox_id") != request_row.get("forward_outbox_id")
+                    or not isinstance(dispatch_evidence.get("attempt_id"), str)
+                    or not isinstance(dispatch_evidence.get("dispatched_at"), datetime)):
+                return {"status": "stale"}
+            if stage == "unknown" and outcome != "confirmed":
+                return {"status": "unknown",
+                        "outbox_id": request_row.get("source_work_outbox_id"),
+                        "manual_notification_outbox_id": request_row.get(
+                            "manual_notification_outbox_id",
+                        )}
+            if (draft.get("draft_id") != draft_id or draft.get("state") != "collecting"
+                    or source.get("message_id") != source_id
+                    or source.get("input_epoch") != active_epoch
+                    or source_id not in draft.get("ordered_message_ids", ())
+                    or (request_row.get("kind") == "awaiting_resend"
+                        and source.get("audio_input_state") != "awaiting_resend")
+                    or (request_row.get("kind") == "retry_transcription"
+                        and request_row.get("local_input_reuse_abandoned") is not True
+                        and source.get("transcription_state") != "failed")
+                    or _text_checkpoint_state(
+                        self.client, transaction, source, context_id=context_id,
+                        draft_id=draft_id, source_id=source_id, input_epoch=active_epoch,
+                    ) != "absent"):
+                return {"status": "stale"}
+            request_row.update({"forward_stage": outcome, "forward_settled_at": now,
+                                "updated_at": now})
+            if outcome == "local":
+                work_id = self._reserve_recovery_source_epoch(
+                    transaction, request_row, source_ref, source,
+                    context_id=context_id, draft_id=draft_id, source_id=source_id,
+                    previous_epoch=epoch, now=now, local_reuse=True,
+                )
+                next_epoch = request_row["accepted_epoch"]
+                request_row.update({"state": "accepted", "forward_stage": "confirmed",
+                                    "accepted_epoch": next_epoch,
+                                    "source_work_outbox_id": work_id,
+                                    "local_input_reused": True})
+            elif outcome == "confirmed" and isinstance(carrier, Mapping):
+                message_id = carrier.get("message_id")
+                sent = carrier.get("date")
+                media = carrier.get("voice") or carrier.get("audio")
+                file_id = media.get("file_id") if isinstance(media, Mapping) else None
+                file_unique_id = media.get("file_unique_id") if isinstance(media, Mapping) else None
+                expected_unique = source.get("audio_file_unique_id")
+                if (type(message_id) is not int or message_id < 1 or type(sent) is not int
+                        or sent <= 0 or not isinstance(file_id, str) or not file_id
+                        or not isinstance(file_unique_id, str) or not file_unique_id
+                        or not isinstance(carrier.get("chat"), Mapping)
+                        or carrier["chat"].get("id") != request_row.get("source_binding", {}).get("chat_id")
+                        or (carrier.get("message_thread_id") not in (None, 0)
+                            and carrier.get("message_thread_id")
+                            != request_row.get("source_binding", {}).get("thread_id"))
+                        or (isinstance(expected_unique, str) and expected_unique
+                            and expected_unique != file_unique_id)):
+                    manual_outbox = self._prepare_manual_fallback_in_transaction(
+                        transaction, request_row, reason="unavailable", now=now,
+                    )
+                    request_row.update({"forward_stage": "failed", "forward_settled_at": now})
+                    transaction.set(request_ref, request_row)
+                    return {"status": "failed", "manual_notification_outbox_id": manual_outbox}
+                preserve_epoch = request_row.get("local_input_reuse_abandoned") is True
+                next_epoch = active_epoch if preserve_epoch else active_epoch + 1
+                work_id = self._reserve_recovery_source_epoch(
+                    transaction, request_row, source_ref, source,
+                    context_id=context_id, draft_id=draft_id, source_id=source_id,
+                    previous_epoch=active_epoch, now=now, carrier={
+                        "message_id": message_id, "file_id": file_id,
+                        "file_unique_id": file_unique_id, "date": sent,
+                    }, preserve_epoch=preserve_epoch,
+                )
+                request_row.update({"state": "accepted", "accepted_epoch": next_epoch,
+                                    "accepted_carrier_id": message_id,
+                                    "source_work_outbox_id": work_id})
+            elif outcome in {"unknown", "failed", "known_invalid"}:
+                reason = ("known_invalid" if outcome == "known_invalid" else
+                          "unavailable" if outcome == "failed" else "unconfirmed")
+                request_row["forward_stage"] = (
+                    "known_invalid" if outcome == "known_invalid" else outcome
+                )
+                manual_outbox = self._prepare_manual_fallback_in_transaction(
+                    transaction, request_row, reason=reason, now=now,
+                )
+            transaction.set(request_ref, request_row)
+            return {"status": request_row["forward_stage"],
+                    "outbox_id": request_row.get("source_work_outbox_id"),
+                    "manual_notification_outbox_id": request_row.get(
+                        "manual_notification_outbox_id",
+                    )}
+        return _txn(self.client.transaction(max_attempts=5))
+
+    def _reserve_recovery_source_epoch(
+        self, transaction: Any, request: dict[str, Any], source_ref: Any,
+        source: dict[str, Any], *, context_id: str, draft_id: str, source_id: int,
+        previous_epoch: int, now: datetime, carrier: Mapping[str, Any] | None = None,
+        local_reuse: bool = False, preserve_epoch: bool = False,
+    ) -> str:
+        """Reset one logical source to its next input epoch and prepare its task."""
+        next_epoch = previous_epoch if preserve_epoch else previous_epoch + 1
+        if carrier is not None:
+            source.update({
+                "latest_input_message_id": carrier["message_id"],
+                "latest_input_file_id": carrier["file_id"],
+                "latest_input_file_unique_id": carrier["file_unique_id"],
+                "latest_input_sent_at": datetime.fromtimestamp(carrier["date"], tz=now.tzinfo),
+            })
+        if local_reuse:
+            carrier_message_id = source.get("latest_input_message_id") or source_id
+            file_id = source.get("latest_input_file_id") or source.get("audio_file_id")
+            file_unique_id = (source.get("latest_input_file_unique_id")
+                              or source.get("audio_file_unique_id"))
+            if (type(carrier_message_id) is not int or not isinstance(file_id, str)
+                    or not file_id or not isinstance(file_unique_id, str) or not file_unique_id):
+                raise ValueError("local audio retry authorization is incomplete")
+            source["audio_local_retry_authorization"] = {
+                "from_epoch": previous_epoch, "to_epoch": next_epoch,
+                "carrier_message_id": carrier_message_id,
+                "file_id": file_id, "file_unique_id": file_unique_id,
+            }
+        else:
+            source.pop("audio_local_retry_authorization", None)
+        source.pop("audio_local_retry_forwarding_request_id", None)
+        processing = _processing(source)
+        processing.update({
+            "stage": "pending", "owner": None, "expires_at": None,
+            "rpc_deadline_at": None, "lease_check_outbox_id": None,
+            "active_attempt_id": None,
+        })
+        source.update({
+            "input_epoch": next_epoch, "input_started_epoch": None,
+            "input_started_at": None, "audio_input_state": "pending",
+            "transcription_state": "pending", "transcription_text": None,
+            "transcription_ref": None, "transcription_response_manifest": None,
+            "transcription_delivery_outbox_id": None,
+            "audio_recovery_request_id": (
+                request.get("request_id") if local_reuse else None
+            ),
+            "audio_processing": processing,
+        })
+        operation_id = audio_source_operation_id(context_id, draft_id, source_id, next_epoch)
+        outbox_id = (
+            "tg-preview-source-" + _stable_id("local-fallback-", request["request_id"], next_epoch)
+            if preserve_epoch else
+            "tg-preview-source-" + operation_id.removeprefix("tgaudio-")
+        )
+        prepared = prepare_outbox_record_in_transaction(
+            self.client, transaction, outbox_id,
+            target_kind=OutboxTargetKind.TELEGRAM_DISPATCH, generation=next_epoch,
+            schedule_at=now, now=now, context_id=context_id, operation_id=operation_id,
+        )
+        write_prepared_outbox_record(transaction, prepared)
+        transaction.set(source_ref, source)
+        request["accepted_epoch"] = next_epoch
+        request["source_work_outbox_id"] = outbox_id
+        return outbox_id
 
     def _schedule_successor_check(
         self, transaction: Any, *, outbox_id: str, context_id: str,
@@ -470,10 +1251,13 @@ class _TelegramAudioRecoveryMixin:
             "context_id": context_id, "draft_id": draft_id, "source_id": source_id,
             "input_epoch": epoch, "original_message_id": (
                 original_message_id if type(original_message_id) is int else source_id
-            ), "original_source_chat_id": original_chat_id,
+            ),
+            "bot_chat_message_id": source_id,
+            "original_source_chat_id": original_chat_id,
             "original_time": original_date, "position": position,
             "position_count": count, "chat_id": context.get("chat_id"),
             "thread_id": thread_id, "reply_to_message_id": source_id,
+            "owner_user_id": source.get("intake_user_id"),
         }
         token = _request_token()
         notification_id = _stable_id("tgaudiorecoverymsg-", request_id)
@@ -507,6 +1291,7 @@ class _TelegramAudioRecoveryMixin:
         request = {
             "request_id": request_id, "kind": kind, "context_id": context_id,
             "draft_id": draft_id, "source_id": source_id, "input_epoch": epoch,
+            "dialog_number": dialog_number,
             "source_binding": binding,
             "failed_generation": epoch if kind == "retry_transcription" else None,
             "failed_processing_fence": (
@@ -517,6 +1302,12 @@ class _TelegramAudioRecoveryMixin:
             "created_at": now,
         }
         transaction.set(request_ref, request)
+        control_ref = self.client.collection(AUDIO_RECOVERY_CONTROLS).document(token)
+        transaction.set(control_ref, {
+            "request_id": request_id, "notification_id": notification_id,
+            "context_id": context_id, "draft_id": draft_id,
+            "source_id": source_id, "input_epoch": epoch,
+        })
         return request
 
 

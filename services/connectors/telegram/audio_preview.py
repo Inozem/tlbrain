@@ -14,6 +14,7 @@ import json
 import logging
 import asyncio
 import threading
+from collections import OrderedDict
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 
@@ -24,6 +25,7 @@ MAX_PREPARED_REPLY_LENGTH = MAX_TELEGRAM_TEXT_LENGTH - FALLBACK_PREFIX_ALLOWANCE
 _NUMBERING_HEADROOM = 32
 _CHUNK_TEXT_LENGTH = MAX_PREPARED_REPLY_LENGTH - _NUMBERING_HEADROOM
 logger = logging.getLogger(__name__)
+_LOCAL_AUDIO_CACHE_MAX_BYTES = 20 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +217,7 @@ class _SourceExecution:
     retry_store: Any = None
     governor: Any = None
     commit_result: Any = None
+    local_cache_key: tuple[Any, ...] | None = None
 
 
 class TelegramAudioPreviewRuntime:
@@ -239,6 +242,29 @@ class TelegramAudioPreviewRuntime:
         self.owner = owner or uuid4().hex
         self._active_source_lock = threading.Lock()
         self._active_sources: set[tuple[str, str, int, int]] = set()
+        self._local_audio_lock = threading.Lock()
+        self._local_audio_inputs: OrderedDict[tuple[Any, ...], tuple[Any, int]] = OrderedDict()
+        self._local_audio_bytes = 0
+
+    def has_local_audio_input(
+        self, context_id: str, draft_id: str, source_id: int, input_epoch: int,
+        carrier_message_id: int, file_unique_id: str | None, file_id: str,
+    ) -> bool:
+        """Report exact failed-epoch/carrier bytes owned by this runtime instance."""
+        key = self._local_audio_cache_key(
+            context_id, draft_id, source_id, input_epoch,
+            carrier_message_id, file_unique_id, file_id,
+        )
+        with self._local_audio_lock:
+            return key in self._local_audio_inputs
+
+    @staticmethod
+    def _local_audio_cache_key(
+        context_id: str, draft_id: str, source_id: int, input_epoch: int,
+        carrier_message_id: int, file_unique_id: str | None, file_id: str,
+    ) -> tuple[Any, ...]:
+        return (context_id, draft_id, source_id, input_epoch,
+                carrier_message_id, file_unique_id, file_id)
 
     async def handle_task(self, task: Mapping[str, Any]) -> TelegramAudioPreviewResult:
         """Process the exact source named by a durable Telegram dispatch task."""
@@ -444,6 +470,9 @@ class TelegramAudioPreviewRuntime:
             return await self._publish_committed_source(work)
         if await self._input_is_already_started(work, source):
             return TelegramAudioPreviewResult("input_started_pending", outbox_id, retryable=True)
+        local_fallback = await self._schedule_local_retry_forward(work, source)
+        if local_fallback is not None:
+            return local_fallback
         lease_or_result = await self._claim_source(work)
         if isinstance(lease_or_result, TelegramAudioPreviewResult):
             return lease_or_result
@@ -493,6 +522,57 @@ class TelegramAudioPreviewRuntime:
             return True
         return False
 
+    async def _schedule_local_retry_forward(
+        self, work: tuple[Any, ...], source: Mapping[str, Any],
+    ) -> TelegramAudioPreviewResult | None:
+        """Forward through the accepted Retry if this runtime no longer has its bytes."""
+        context_id, draft_id, source_id, epoch, outbox_id = work[:5]
+        authorization = source.get("audio_local_retry_authorization")
+        if not isinstance(authorization, Mapping) or authorization.get("to_epoch") != epoch:
+            return None
+        required = {
+            "from_epoch": authorization.get("from_epoch"),
+            "carrier_message_id": authorization.get("carrier_message_id"),
+            "file_unique_id": authorization.get("file_unique_id"),
+            "file_id": authorization.get("file_id"),
+        }
+        valid = (
+            type(required["from_epoch"]) is int and required["from_epoch"] < epoch
+            and type(required["carrier_message_id"]) is int
+            and isinstance(required["file_unique_id"], str) and bool(required["file_unique_id"])
+            and isinstance(required["file_id"], str) and bool(required["file_id"])
+            and required["carrier_message_id"] == (
+                source.get("latest_input_message_id") or source_id
+            )
+            and required["file_unique_id"] == (
+                source.get("latest_input_file_unique_id") or source.get("audio_file_unique_id")
+            )
+            and required["file_id"] == (
+                source.get("latest_input_file_id") or source.get("audio_file_id")
+            )
+        )
+        key = self._local_audio_cache_key(
+            context_id, draft_id, source_id, required["from_epoch"],
+            required["carrier_message_id"], required["file_unique_id"], required["file_id"],
+        ) if valid else None
+        with self._local_audio_lock:
+            cached = self._local_audio_inputs.get(key) if key is not None else None
+        if cached is not None:
+            return None
+        reserve = getattr(self.repository, "reserve_audio_recovery_local_fallback", None)
+        if not callable(reserve):
+            return TelegramAudioPreviewResult("local_input_unavailable", outbox_id)
+        fallback_outbox_id = await _storage_call(
+            reserve, context_id, draft_id, source_id, epoch, now=self.clock(),
+        )
+        if not isinstance(fallback_outbox_id, str):
+            return TelegramAudioPreviewResult("local_input_unavailable", outbox_id)
+        try:
+            await self._publish_recovery_outboxes([fallback_outbox_id])
+        except Exception:
+            return TelegramAudioPreviewResult("recovery_enqueue_pending", outbox_id, retryable=True)
+        return TelegramAudioPreviewResult("local_input_forward_scheduled", outbox_id)
+
     async def _claim_source(
         self, work: tuple[Any, ...],
     ) -> Any | TelegramAudioPreviewResult:
@@ -523,6 +603,13 @@ class TelegramAudioPreviewRuntime:
 
         prepared = await self._prepare_source_execution(work, source, lease)
         if isinstance(prepared, TelegramAudioPreviewResult):
+            if prepared.status == "local_input_unavailable":
+                await _storage_call(
+                    self.repository.release_audio_source_work, lease, now=self.clock(),
+                )
+                fallback = await self._schedule_local_retry_forward(work, source)
+                if fallback is not None:
+                    return fallback
             return prepared
         execution, transcriber = prepared
         context_id, draft_id = work[:2]
@@ -546,6 +633,7 @@ class TelegramAudioPreviewRuntime:
                     context_id, draft_id, active_lease=execution,
                 ))
                 results = await asyncio.gather(cleanup, delivery_task, return_exceptions=True)
+                self._forget_local_audio_input(execution)
                 blocked = True if isinstance(results[1], BaseException) else bool(results[1])
             else:
                 blocked = await self._publish_ready_previews(
@@ -581,12 +669,49 @@ class TelegramAudioPreviewRuntime:
         if isinstance(source.get("latest_input_message_id"), int):
             accepted_message["message_id"] = source["latest_input_message_id"]
         execution = _SourceExecution(work, source, lease, accepted_message=accepted_message)
+        carrier_id = accepted_message.get("message_id", source_id)
+        unique_id = (source.get("latest_input_file_unique_id")
+                     or source.get("audio_file_unique_id"))
+        cache_key = self._local_audio_cache_key(
+            context_id, draft_id, source_id, epoch, carrier_id, unique_id, file_id,
+        )
+        authorization = source.get("audio_local_retry_authorization")
+        if isinstance(authorization, Mapping) and authorization.get("to_epoch") == epoch:
+            authorized_carrier_id = authorization.get("carrier_message_id")
+            authorized_unique_id = authorization.get("file_unique_id")
+            authorized_file_id = authorization.get("file_id")
+            if (type(authorization.get("from_epoch")) is not int
+                    or authorization["from_epoch"] >= epoch
+                    or authorized_carrier_id != carrier_id
+                    or authorized_unique_id != unique_id or authorized_file_id != file_id):
+                return TelegramAudioPreviewResult("local_input_unavailable", outbox_id)
+            prior_key = self._local_audio_cache_key(
+                context_id, draft_id, source_id, authorization.get("from_epoch"),
+                authorized_carrier_id, authorized_unique_id, authorized_file_id,
+            )
+            with self._local_audio_lock:
+                cached = self._local_audio_inputs.pop(prior_key, None)
+                if cached is not None:
+                    self._local_audio_bytes -= cached[1]
+                    self._remember_local_audio_input_locked(cache_key, cached[0], cached[1])
+                    execution.download_cache = cached[0]
+            if execution.download_cache is None:
+                return TelegramAudioPreviewResult(
+                    "local_input_unavailable", outbox_id, retryable=True,
+                )
+        else:
+            with self._local_audio_lock:
+                cached = self._local_audio_inputs.get(cache_key)
+                if cached is not None:
+                    self._local_audio_inputs.move_to_end(cache_key)
+                    execution.download_cache = cached[0]
+        execution.local_cache_key = cache_key
         transcriber = TelegramAudioTranscriber(
             telegram_client=self.telegram_client, repository=self.repository,
             gemini_client_factory=self.gemini_client_factory, context_id=context_id,
             assert_current=lambda: self._assert_source_current(execution),
             cached_download=execution.download_cache,
-            on_download=lambda item: setattr(execution, "download_cache", item),
+            on_download=lambda item: self._remember_local_audio_input(execution, item),
             defer_cleanup=True,
             on_cleanup_resource=lambda kind, item: _remember_cleanup(
                 execution.cleanup_resources, kind, item,
@@ -602,6 +727,36 @@ class TelegramAudioPreviewRuntime:
             error_classifier=lambda _error, _stage: ("execution", None),
         )
         return execution, transcriber
+
+    def _remember_local_audio_input(self, execution: _SourceExecution, item: Any) -> None:
+        """Retain bytes only in this process incarnation for a source retry."""
+        execution.download_cache = item
+        size = _local_audio_size(item)
+        if size <= 0 or size > _LOCAL_AUDIO_CACHE_MAX_BYTES or execution.local_cache_key is None:
+            return
+        with self._local_audio_lock:
+            self._remember_local_audio_input_locked(execution.local_cache_key, item, size)
+
+    def _remember_local_audio_input_locked(
+        self, key: tuple[Any, ...], item: Any, size: int,
+    ) -> None:
+        previous = self._local_audio_inputs.pop(key, None)
+        if previous is not None:
+            self._local_audio_bytes -= previous[1]
+        while (self._local_audio_inputs
+               and self._local_audio_bytes + size > _LOCAL_AUDIO_CACHE_MAX_BYTES):
+            _old_key, (_old_item, old_size) = self._local_audio_inputs.popitem(last=False)
+            self._local_audio_bytes -= old_size
+        self._local_audio_inputs[key] = (item, size)
+        self._local_audio_bytes += size
+
+    def _forget_local_audio_input(self, execution: _SourceExecution) -> None:
+        if execution.local_cache_key is None:
+            return
+        with self._local_audio_lock:
+            previous = self._local_audio_inputs.pop(execution.local_cache_key, None)
+            if previous is not None:
+                self._local_audio_bytes -= previous[1]
 
     def _assert_source_current(self, execution: _SourceExecution) -> None:
         if (execution.heartbeat_failed or not self.repository.is_audio_source_work_current(
@@ -999,6 +1154,11 @@ def _is_terminal_preview_source(source: Mapping[str, Any]) -> bool:
 def _remember_cleanup(resources: dict[tuple[str, Any], Any], kind: str, resource: Any) -> None:
     identity = (id(resource[0]), resource[1]) if kind == "gemini" else id(resource)
     resources[(kind, identity)] = resource
+
+
+def _local_audio_size(item: Any) -> int:
+    data = item.get("data") if isinstance(item, Mapping) else getattr(item, "data", None)
+    return len(data) if isinstance(data, bytes) else 0
 
 
 def _preview_delivery_terminal(notification: Mapping[str, Any]) -> bool:

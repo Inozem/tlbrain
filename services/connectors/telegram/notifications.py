@@ -279,30 +279,51 @@ class TelegramNotificationPublisher:
                         or len(prefix) + 2 > FALLBACK_PREFIX_ALLOWANCE):
                     raise ValueError("preview fallback prefix is invalid")
                 body = f"{prefix}\n\n{body}"
+        presentation = delivery_presentation(
+            reservation.get("presentation"), is_send=reservation["is_send"],
+            reply_markup=reservation.get("reply_markup"),
+        )
+        if reservation["is_send"]:
+            kwargs = {"message_thread_id": thread_id}
+            if preview_part and not fallback:
+                reply_id = reservation.get("preview_reply_to_message_id")
+                if type(reply_id) is not int or reply_id < 1:
+                    raise ValueError("preview reply target is invalid")
+                kwargs["reply_to_message_id"] = reply_id
+            elif recovery_request and not fallback:
+                reply_id = reservation.get("recovery_reply_to_message_id")
+                if type(reply_id) is not int or reply_id < 1:
+                    raise ValueError("audio recovery reply target is invalid")
+                kwargs["reply_to_message_id"] = reply_id
+            if preview_part and presentation is not None:
+                raise ValueError("audio preview replies must use plain text")
+            if reservation.get("reply_markup") is not None:
+                kwargs["reply_markup"] = reservation["reply_markup"]
+            if presentation == "rich_markdown":
+                kwargs["presentation"] = "rich_markdown"
+            if recovery_request:
+                record_dispatch = getattr(
+                    self.repository, "record_audio_recovery_notification_dispatch", None,
+                )
+                if callable(record_dispatch):
+                    dispatched = await storage_call(
+                        _offload_repository_call, record_dispatch, notification_id,
+                        diagnostic_notification_id=notification_id,
+                        diagnostic_attempt_id=attempt_id, diagnostic_action=action,
+                        diagnostic_revision=revision, phase="dispatch_authorization",
+                        attempt_id=attempt_id, revision=revision, now=self.clock(),
+                    )
+                    if dispatched is not True:
+                        raise RuntimeError("audio recovery send authority changed")
+        else:
+            kwargs = {}
+            if reservation.get("reply_markup") is not None:
+                kwargs["reply_markup"] = reservation["reply_markup"]
+            if presentation == "rich_markdown":
+                kwargs["presentation"] = "rich_markdown"
         retry_after = None
         try:
-            presentation = delivery_presentation(
-                reservation.get("presentation"), is_send=reservation["is_send"],
-                reply_markup=reservation.get("reply_markup"),
-            )
             if reservation["is_send"]:
-                kwargs = {"message_thread_id": thread_id}
-                if preview_part and not fallback:
-                    reply_id = reservation.get("preview_reply_to_message_id")
-                    if type(reply_id) is not int or reply_id < 1:
-                        raise ValueError("preview reply target is invalid")
-                    kwargs["reply_to_message_id"] = reply_id
-                elif recovery_request and not fallback:
-                    reply_id = reservation.get("recovery_reply_to_message_id")
-                    if type(reply_id) is not int or reply_id < 1:
-                        raise ValueError("audio recovery reply target is invalid")
-                    kwargs["reply_to_message_id"] = reply_id
-                if preview_part and presentation is not None:
-                    raise ValueError("audio preview replies must use plain text")
-                if reservation.get("reply_markup") is not None:
-                    kwargs["reply_markup"] = reservation["reply_markup"]
-                if presentation == "rich_markdown":
-                    kwargs["presentation"] = "rich_markdown"
                 response = await self.client.send_message(chat_id, body, **kwargs)
                 message_id = response.get("message_id") if isinstance(response, dict) else None
                 if type(message_id) is not int or message_id < 1:
@@ -316,11 +337,6 @@ class TelegramNotificationPublisher:
                     known_message = True
                     known_message_id = message_id
             else:
-                kwargs = {}
-                if reservation.get("reply_markup") is not None:
-                    kwargs["reply_markup"] = reservation["reply_markup"]
-                if presentation == "rich_markdown":
-                    kwargs["presentation"] = "rich_markdown"
                 await self.client.edit_message_text(chat_id, reservation["message_id"], body, **kwargs)
                 outcome, message_id = "edited", None
         except TelegramAPIError as exc:

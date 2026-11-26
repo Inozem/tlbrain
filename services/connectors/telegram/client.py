@@ -64,6 +64,7 @@ class TelegramClient:
         self._timeout = min(float(timeout), 90.0)
         self._http = http_client or httpx.AsyncClient(follow_redirects=False)
         self._owns_http = http_client is None
+        self._bot_identity: dict[str, Any] | None = None
 
     async def aclose(self) -> None:
         if self._owns_http:
@@ -118,6 +119,40 @@ class TelegramClient:
         if text is not None:
             payload["text"] = text[:200]
         return await self._call_boolean("answerCallbackQuery", payload)
+
+    async def get_me(self) -> dict[str, Any]:
+        """Return and cache Telegram's authenticated bot identity."""
+        if self._bot_identity is None:
+            identity = await self._call("getMe", {})
+            if (type(identity.get("id")) is not int or identity["id"] <= 0
+                    or identity.get("is_bot") is not True):
+                raise TelegramAPIError("invalid_response")
+            self._bot_identity = dict(identity)
+        return dict(self._bot_identity)
+
+    async def forward_message(
+        self, chat_id: int | str, from_chat_id: int | str, message_id: int, *,
+        message_thread_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Forward one exact source message and return its validated carrier."""
+        if type(message_id) is not int or message_id < 1:
+            raise ValueError("message_id must be a positive integer")
+        payload: dict[str, Any] = {
+            "chat_id": chat_id, "from_chat_id": from_chat_id,
+            "message_id": message_id,
+        }
+        if message_thread_id is not None:
+            payload["message_thread_id"] = message_thread_id
+        result = await self._call("forwardMessage", payload)
+        if (type(result.get("message_id")) is not int or result["message_id"] < 1
+                or type(result.get("date")) is not int or result["date"] <= 0
+                or not isinstance(result.get("chat"), dict)
+                or result["chat"].get("id") != chat_id
+                or (result.get("message_thread_id") not in (None, 0)
+                    and result.get("message_thread_id") != message_thread_id)
+                or not isinstance(result.get("voice") or result.get("audio"), dict)):
+            raise TelegramAPIError("invalid_response")
+        return result
 
     async def send_chat_action(
         self, chat_id: int | str, action: str, *, message_thread_id: int | None = None,

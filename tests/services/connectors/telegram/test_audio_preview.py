@@ -355,6 +355,15 @@ class _PreviewSystem:
             def __init__(self) -> None:
                 self.worker = None
 
+            def has_local_audio_input(
+                self, context_id, draft_id, source_id, input_epoch,
+                carrier_message_id, file_unique_id, file_id,
+            ) -> bool:
+                return bool(self.worker is not None and self.worker.has_local_audio_input(
+                    context_id, draft_id, source_id, input_epoch, carrier_message_id,
+                    file_unique_id, file_id,
+                ))
+
             async def handle_task(self, task):
                 if system.dispatch_observer is not None:
                     system.dispatch_observer(task)
@@ -399,6 +408,7 @@ class _PreviewSystem:
             queue_worker=adapter,
             notification_publisher=self.notification_publisher,
             oidc_verifier=lambda _token: SimpleNamespace(authorized=True),
+            audio_recovery_local_input=adapter,
             telegram_enabled=True,
         )
         self.apps.append(app)

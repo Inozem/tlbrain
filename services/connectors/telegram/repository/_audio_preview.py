@@ -1015,6 +1015,7 @@ class _TelegramAudioPreviewMixin:
                     or source_id not in draft["ordered_message_ids"]
                     or source.get("message_id") != source_id
                     or source.get("input_epoch") != input_epoch
+                    or source.get("audio_local_retry_forwarding_request_id") is not None
                     or not (source.get("latest_input_file_id") or source.get("audio_file_id"))
                     or source.get("audio_input_state") in {"awaiting_resend", "transcribed"}
                     or text_state != "absent"

@@ -496,6 +496,7 @@ def create_app(
     status_check_worker: Any = None,
     oidc_verifier: Any = None,
     telegram_client: Any = None,
+    audio_recovery_local_input: Any = None,
     telegram_enabled: bool | None = None,
 ) -> FastAPI:
     app = FastAPI()
@@ -507,6 +508,7 @@ def create_app(
     app.state.telegram_status_check_worker = status_check_worker
     app.state.telegram_oidc_verifier = oidc_verifier
     app.state.telegram_client = telegram_client
+    app.state.telegram_audio_recovery_local_input = audio_recovery_local_input
     app.state.telegram_enabled = telegram_enabled
 
     async def authenticate(request: Request):
@@ -630,7 +632,12 @@ def create_app(
                 return JSONResponse({"detail": "webhook unavailable"}, status_code=503)
         try:
             if "callback_query" in update:
-                await _handle_save_callback(app, intake_instance, update)
+                callback = update.get("callback_query")
+                callback_data = callback.get("data") if isinstance(callback, dict) else None
+                if isinstance(callback_data, str) and callback_data.startswith("ar:"):
+                    await _handle_audio_recovery_callback(app, intake_instance, update)
+                else:
+                    await _handle_save_callback(app, intake_instance, update)
             else:
                 await _offload_sync(intake_instance.handle_update, update)
         except Exception as exc:
@@ -691,6 +698,8 @@ def create_app(
             record = await _offload_sync(_load_task_record, payload, "telegram_dispatch")
             if record is None:
                 return {"status": "noop"}
+            if record.outbox_id.startswith(("tgaudioforward-", "tgaudioforwardlocal-")):
+                return await _dispatch_audio_recovery_forward(app, record)
             publisher = app.state.telegram_notification_publisher
             task_notification = None
             if record.notification_id:
@@ -724,6 +733,12 @@ def create_app(
                 return worker
             await _schedule_dispatch_status_checks(app, record, publisher)
             settled = await worker.handle_task(payload)
+            if (getattr(settled, "status", None) == "recovery_enqueue_pending"
+                    and app.state.telegram_audio_recovery_local_input is not None
+                    and record.outbox_id.startswith((
+                        "tg-preview-source-", "tgaudiorestart-",
+                    ))):
+                return JSONResponse({"error": "Audio recovery enqueue unavailable"}, status_code=503)
             client = await _publish_ready_head_wakeup(app, record)
             lifecycle_pending = await _publish_terminal_status(app, record, publisher, client)
             if lifecycle_pending is not None:
@@ -869,6 +884,146 @@ async def _handle_save_callback(app: FastAPI, intake: Any, update: Any) -> None:
         publications.append(_offload_sync(intake.publish_result, result))
     if publications:
         await asyncio.gather(*publications)
+
+
+async def _handle_audio_recovery_callback(app: FastAPI, intake: Any, update: Any) -> None:
+    """Reserve one recovery action, answer Telegram promptly, then publish its task."""
+    callback = update.get("callback_query") if isinstance(update, dict) else None
+    query_id = callback.get("id") if isinstance(callback, dict) else None
+    publisher, client = await _callback_telegram_runtime(app)
+    identity = None
+    message = callback.get("message") if isinstance(callback, dict) else None
+    if isinstance(message, dict) and isinstance(message.get("from"), dict):
+        try:
+            identity = await client.get_me() if client is not None else None
+        except Exception:
+            identity = None
+    try:
+        result = await _offload_sync(
+            intake.handle_audio_recovery_callback, update, bot_identity=identity,
+        )
+    except Exception:
+        await _answer_save_callback(
+            client, query_id,
+            "Could not confirm this audio action. Check the recovery request before retrying.",
+        )
+        raise
+    accepted = bool(result.get("accepted")) if isinstance(result, dict) else False
+    await _answer_save_callback(
+        client, query_id,
+        "Audio recovery accepted." if accepted else "This audio button is no longer available.",
+    )
+    if accepted:
+        await _offload_sync(intake.publish_result, result)
+
+
+async def _dispatch_audio_recovery_forward(app: FastAPI, record: Any) -> dict[str, Any] | JSONResponse:
+    """Run one guarded Bot API forward from its durable recovery outbox task."""
+    from services.connectors.telegram.repository import TelegramRepository
+    from core.integrations.firestore.client import get_client
+
+    repository = TelegramRepository(get_client())
+    publisher_clock = getattr(app.state.telegram_notification_publisher, "clock", None)
+    now = publisher_clock() if callable(publisher_clock) else datetime.now(timezone.utc)
+    metadata = await _offload_sync(repository.get_audio_recovery_forward_task, record.outbox_id)
+    request_id = metadata.get("request_id") if isinstance(metadata, dict) else None
+    if not isinstance(request_id, str):
+        return {"status": "noop"}
+    state = await _offload_sync(
+        repository.begin_audio_recovery_forward, request_id, record.outbox_id, now=now,
+    )
+    if state.get("status") != "dispatch":
+        if state.get("status") == "in_flight":
+            return JSONResponse({"error": "Audio recovery is still in flight"}, status_code=503)
+        repair_id = state.get("outbox_id")
+        if isinstance(repair_id, str):
+            try:
+                await _offload_sync(_DurableOutboxPublisher(repository.client).publish, repair_id)
+            except Exception:
+                return JSONResponse({"error": "Audio recovery enqueue unavailable"}, status_code=503)
+        return {"status": state.get("status", "stale")}
+    request = state.get("request", {})
+    binding = request.get("source_binding") if isinstance(request, dict) else None
+    binding = binding if isinstance(binding, dict) else {}
+    client = app.state.telegram_client
+    if client is None:
+        try:
+            publisher = app.state.telegram_notification_publisher
+            if publisher is None:
+                publisher = await _offload_sync(_notification_runtime)
+                app.state.telegram_notification_publisher = publisher
+            client = publisher.client
+            app.state.telegram_client = client
+        except Exception:
+            return JSONResponse({"error": "Audio recovery unavailable"}, status_code=503)
+    # A Retry transcription for a known invalid input asks for a corrected file;
+    # forwarding the same bytes would only repeat the terminal validation error.
+    source = {}
+    failed_binding = request.get("kind") == "retry_transcription"
+    if failed_binding:
+        source_rows = await _offload_sync(
+            repository.list_messages, request["context_id"], request["draft_id"],
+        )
+        source = next((row for row in source_rows if row.get("message_id") == request.get("source_id")), {})
+        failed_binding = source.get("audio_processing", {}).get("safe_failure_reason") == "audio input validation"
+    local_input_port = app.state.telegram_audio_recovery_local_input
+    has_local_input = getattr(local_input_port, "has_local_audio_input", None)
+    local_reuse = (
+        not failed_binding and request.get("local_input_reuse_abandoned") is not True
+        and request.get("kind") == "retry_transcription"
+        and callable(has_local_input) and bool(await _offload_sync(
+            has_local_input, request["context_id"], request["draft_id"],
+            request["source_id"], request["input_epoch"],
+            source.get("latest_input_message_id") or source.get("message_id"),
+            source.get("latest_input_file_unique_id") or source.get("audio_file_unique_id"),
+            source.get("latest_input_file_id") or source.get("audio_file_id"),
+        ))
+    )
+    if failed_binding:
+        result = await _offload_sync(
+            repository.settle_audio_recovery_forward, request_id,
+            outcome="known_invalid", carrier=None, now=now,
+        )
+    elif local_reuse:
+        result = await _offload_sync(
+            repository.settle_audio_recovery_forward, request_id,
+            outcome="local", carrier=None, now=now,
+        )
+    else:
+        try:
+            carrier = await client.forward_message(
+                binding["chat_id"], binding["chat_id"],
+                binding["bot_chat_message_id"], message_thread_id=binding.get("thread_id"),
+            )
+        except Exception as exc:
+            # A transport exception is unknown; a definitive Telegram rejection is
+            # a failed stage. Neither outcome authorizes an automatic second call.
+            from services.connectors.telegram.client import TelegramAPIError
+            category = getattr(exc, "category", None)
+            outcome = "failed" if isinstance(exc, TelegramAPIError) and category in {
+                "not_found", "authorization", "provider_error", "invalid_response",
+            } else "unknown"
+            result = await _offload_sync(
+                repository.settle_audio_recovery_forward, request_id,
+                outcome=outcome, carrier=None, now=now,
+            )
+        else:
+            # Keep persistence exceptions outside the Bot API exception handler:
+            # a confirmed forward must never be reclassified as transport failure.
+            result = await _offload_sync(
+                repository.settle_audio_recovery_forward, request_id,
+                outcome="confirmed", carrier=carrier, now=now,
+            )
+    publish_ids = [value for value in (
+        result.get("outbox_id"), result.get("manual_notification_outbox_id"),
+    ) if isinstance(value, str)]
+    for publish_id in dict.fromkeys(publish_ids):
+        try:
+            await _offload_sync(_DurableOutboxPublisher(repository.client).publish,
+                                publish_id)
+        except Exception:
+            return JSONResponse({"error": "Audio retry enqueue unavailable"}, status_code=503)
+    return {"status": result.get("status", "stale")}
 
 
 async def _publish_save_card_best_effort(publisher: Any, notification_id: str) -> None:

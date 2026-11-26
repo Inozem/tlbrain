@@ -1047,6 +1047,7 @@ def test_retry_transcription_keeps_middle_voice_position_and_does_not_start_twic
     before = len([event for event in sdk_fakes.trace
                   if event.get("boundary") == "gemini"
                   and event.get("operation") == "generate_content"])
+    _queue_transcript(sdk_fakes, "recovered B")
     retry_action_start = len(system.tasks)
     assert system.webhook(worker_app, callback).status_code == 200
     assert system.webhook(worker_app, {**callback, "update_id": 1305}).status_code == 200
@@ -1054,8 +1055,6 @@ def test_retry_transcription_keeps_middle_voice_position_and_does_not_start_twic
     assert not [row for row in system.sent if row[0] == "forwardMessage"], (
         "the original source remains available, so Retry transcription need not forward it"
     )
-    _queue_transcript(sdk_fakes, "recovered B")
-
     source_b = next(row for row in system.repository.list_messages(context_id, draft_id)
                     if row["message_id"] == 302)
     retry_task = system.source_task(302)
@@ -1221,11 +1220,12 @@ def test_known_invalid_retry_requests_corrected_file_and_never_recognizes_invali
 
     failure_prompt, prompt_id = _send_message_for_source(system, 302)
     retry_token = _button_data(failure_prompt, "Retry transcription")
+    action_task_start = len(system.tasks)
     assert system.webhook(app, _callback(
         callback_id="invalid-retry", update_id=1404,
         data=retry_token, message_id=prompt_id,
     )).status_code == 200
-    system.drain_deliveries()
+    _drain_new_durable_work(system, app, action_task_start)
     request_for_correction = [
         (method, payload) for method, payload in system.sent
         if ((method == "sendMessage"

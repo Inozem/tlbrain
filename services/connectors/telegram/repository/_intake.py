@@ -1080,7 +1080,13 @@ def _persist_accepted_forward(
             "updated_at": now,
         })
         transaction.set(previous_notification_ref, previous_notification)
-    transaction.set(message_ref, _source_data(source))
+    source_data = _source_data(source)
+    # Keep the acceptor identity with the logical source so later recovery
+    # controls can validate the original submitter without consulting whichever
+    # receipt group happens to be open at callback time.
+    if draft.data.get("audio_preview_version") == 1:
+        source_data["intake_user_id"] = receipt_group.get("owner_user_id")
+    transaction.set(message_ref, source_data)
     draft.data["ordered_message_ids"] = list(draft.data.get("ordered_message_ids", [])) + [message_id]
     transaction.set(draft.ref, draft.data)
     if ingress_binding_ref is not None and ingress_binding is not None:
