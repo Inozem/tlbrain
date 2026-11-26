@@ -242,6 +242,10 @@ class TelegramAudioPreviewRuntime:
 
     async def handle_task(self, task: Mapping[str, Any]) -> TelegramAudioPreviewResult:
         """Process the exact source named by a durable Telegram dispatch task."""
+        if isinstance(task, Mapping) and isinstance(task.get("outbox_id"), str):
+            check_result = await self._handle_audio_lease_check(task)
+            if check_result is not None:
+                return check_result
         work = await self._load_work(task)
         if isinstance(work, TelegramAudioPreviewResult):
             return work
@@ -256,6 +260,9 @@ class TelegramAudioPreviewRuntime:
             if (source.get("transcription_state") == "failed"
                     or source.get("audio_input_state") == "awaiting_resend"
                     or processing.get("stage") in {"failed", "awaiting_resend"}):
+                await self._ensure_terminal_failure_request(
+                    context_id, draft_id, source_id, input_epoch,
+                )
                 return TelegramAudioPreviewResult("terminal_failure", outbox_id)
             if (source.get("input_started_epoch") == input_epoch
                     and source.get("input_started_at")):
@@ -274,6 +281,85 @@ class TelegramAudioPreviewRuntime:
             "waiting_for_preview_order" if blocked else "completed",
             outbox_id, retryable=blocked,
         )
+
+    async def _handle_audio_lease_check(
+        self, task: Mapping[str, Any],
+    ) -> TelegramAudioPreviewResult | None:
+        """Handle only canonical no-operation lease checks registered by the repo."""
+        outbox_id = task.get("outbox_id")
+        if not isinstance(outbox_id, str) or not outbox_id.startswith("tgaudiocheck-"):
+            return None
+        from core.integrations.firestore.outbox import (
+            OutboxTargetKind, PAYLOAD_SCHEMA_VERSION, get_outbox_record, task_payload,
+        )
+        record = await _storage_call(get_outbox_record, self.repository.client, outbox_id)
+        if record is None:
+            return TelegramAudioPreviewResult("invalid_task", outbox_id)
+        canonical = task_payload(record)
+        if (set(task) != set(canonical)
+                or any(task.get(name) != value for name, value in canonical.items())
+                or task.get("schema_version") != PAYLOAD_SCHEMA_VERSION
+                or task.get("target_kind") != OutboxTargetKind.TELEGRAM_DISPATCH.value
+                or record.target_kind is not OutboxTargetKind.TELEGRAM_DISPATCH
+                or record.operation_id is not None or record.notification_id is not None):
+            return TelegramAudioPreviewResult("invalid_task", outbox_id)
+        metadata = await _storage_call(self.repository.get_audio_lease_check, outbox_id)
+        if (not isinstance(metadata, Mapping) or metadata.get("outbox_id") != outbox_id
+                or metadata.get("context_id") != record.context_id):
+            return TelegramAudioPreviewResult("invalid_task", outbox_id)
+        result = await _storage_call(
+            self.repository.process_audio_lease_check, outbox_id, now=self.clock(),
+        )
+        follow_up = result.get("outbox_id") if isinstance(result, Mapping) else None
+        if isinstance(follow_up, str):
+            try:
+                publisher = self.outbox_publisher
+                if publisher is None:
+                    from services.connectors.telegram.app.main import _DurableOutboxPublisher
+                    publisher = _DurableOutboxPublisher(self.repository.client)
+                await _storage_call(publisher.publish, follow_up)
+            except Exception:
+                logger.warning("Telegram audio recovery dispatch enqueue was not confirmed")
+                return TelegramAudioPreviewResult("recovery_enqueue_pending", outbox_id, retryable=True)
+        status = result.get("status", "stale") if isinstance(result, Mapping) else "stale"
+        if status == "transcript_ready":
+            await self._publish_ready_previews(
+                metadata.get("context_id"), metadata.get("draft_id"),
+            )
+        if status == "terminal_failure":
+            await self._ensure_terminal_failure_request(
+                metadata.get("context_id"), metadata.get("draft_id"),
+                metadata.get("source_id"), metadata.get("input_epoch"),
+            )
+            return TelegramAudioPreviewResult("terminal_failure", outbox_id)
+        return TelegramAudioPreviewResult(str(status), outbox_id, retryable=False)
+
+    async def _ensure_terminal_failure_request(
+        self, context_id: Any, draft_id: Any, source_id: Any, epoch: Any,
+    ) -> None:
+        try:
+            request_id = await _storage_call(
+                self.repository.ensure_audio_failure_request,
+                context_id, draft_id, source_id, epoch, now=self.clock(),
+            )
+            if isinstance(request_id, str):
+                outbox_ids = await _storage_call(
+                    self.repository.audio_recovery_request_outbox_ids, request_id,
+                )
+                await self._publish_recovery_outboxes(outbox_ids)
+        except (TypeError, ValueError):
+            logger.warning("Telegram audio failure prompt could not be prepared")
+
+    async def _publish_recovery_outboxes(self, outbox_ids: Any) -> None:
+        if not isinstance(outbox_ids, (list, tuple)):
+            return
+        publisher = self.outbox_publisher
+        if publisher is None:
+            from services.connectors.telegram.app.main import _DurableOutboxPublisher
+            publisher = _DurableOutboxPublisher(self.repository.client)
+        for outbox_id in outbox_ids:
+            if isinstance(outbox_id, str):
+                await _storage_call(publisher.publish, outbox_id)
 
     async def _load_work(self, task: Mapping[str, Any]) -> tuple[Any, ...] | TelegramAudioPreviewResult:
         from core.integrations.firestore.outbox import (
@@ -448,6 +534,10 @@ class TelegramAudioPreviewRuntime:
             failure = await self._run_transcription_attempts(execution, transcriber)
             if failure is not None:
                 release_lease = failure.status == "terminal_failure"
+                if release_lease:
+                    await self._ensure_terminal_failure_request(
+                        work[0], work[1], work[2], work[3],
+                    )
                 return failure
             release_lease = True
             if execution.commit_result is TelegramAudioTranscriptCommitResult.NEW:

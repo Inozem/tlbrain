@@ -327,18 +327,34 @@ def _safe_error(error: OperationError) -> dict[str, Any]:
     categories = {"execution", "rate_limited", "billing", "quota"}
     services = {"gemini", "qdrant", "google_docs", "google_drive", "firestore",
                 "telegram", "core"}
+    category = error.category if isinstance(error.category, str) else "execution"
+    service = error.service if isinstance(error.service, str) else None
     return {
         "code": "audio_stage_error",
-        "category": error.category if isinstance(error.category, str)
-        and error.category in categories else "execution",
+        "category": category if category in categories else "execution",
         "message": "Audio processing failed",
         "retryable": bool(error.retryable),
-        "service": error.service if isinstance(error.service, str)
-        and error.service in services else None,
+        "service": service if service in services else None,
         "stage": error.stage if isinstance(error.stage, str) and len(error.stage) <= 100 else None,
         "sanitized_message": None, "occurred_at": error.occurred_at,
         "failures": None, "operation_id": None,
     }
+
+
+def _safe_failure_reason(error: OperationError | None) -> str | None:
+    """Normalize an error class and category for a user prompt, without its text."""
+    if error is None:
+        return None
+    code = error.code.casefold() if isinstance(error.code, str) else ""
+    category = error.category if isinstance(error.category, str) else "execution"
+    service = error.service if isinstance(error.service, str) else None
+    if code == "telegramaudioinputerror":
+        return "audio input validation"
+    if code in {"telegramapierror", "filenotfounderror"}:
+        return "audio download"
+    if service == "gemini" or category in {"billing", "quota", "rate_limited"}:
+        return "transcription service"
+    return None
 
 
 def _matches_holder(source: Mapping[str, Any], slot: Mapping[str, Any], *,
@@ -575,6 +591,7 @@ class TelegramAudioRetryStore:
             processing["stage"] = next_state.value
             safe_error = _safe_error(error) if error is not None else None
             processing["safe_failure"] = safe_error
+            processing["safe_failure_reason"] = _safe_failure_reason(error)
             processing["next_attempt_at"] = retry_not_before
             processing["active_attempt_id"] = None
             if state is StageState.COMPLETED and stage_key == "transcribe":
@@ -617,6 +634,7 @@ class TelegramAudioRetryStore:
             if processing.get("active_attempt_id") is not None:
                 return False
             processing.update({"stage": "failed", "safe_failure": _safe_error(error),
+                               "safe_failure_reason": _safe_failure_reason(error),
                                "next_attempt_at": None})
             source["audio_processing"] = processing
             transaction.set(self.source_ref, source)

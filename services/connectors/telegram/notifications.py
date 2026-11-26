@@ -204,12 +204,12 @@ class TelegramNotificationPublisher:
 
         delivery = await self._deliver_attempt(notification_id, attempt_id, reservation)
         disposition = await self._settle_attempt(notification_id, attempt_id, delivery, reservation)
-        if (reservation.get("preview_part") is True
+        if ((reservation.get("preview_part") is True
+             or reservation.get("audio_recovery_request_id") is not None)
                 and delivery.outcome == "reply_target_missing"
                 and disposition in {"retry", "pending"}):
-            # The missing native Reply is positive evidence the target is gone.
-            # Reserve another send in this same bounded round; the ledger now
-            # directs that send to the immutable fallback body without Reply.
+            # The missing native Reply proves the target is gone. Reserve the
+            # immutable fallback body through this same bounded notification ledger.
             return await self.publish(
                 notification_id, _refresh_receipt=False,
                 _retry_action_id=_retry_action_id,
@@ -264,13 +264,21 @@ class TelegramNotificationPublisher:
         thread_id = reservation.get("thread_id")
         body = reservation["body"]
         preview_part = reservation.get("preview_part") is True
-        fallback = preview_part and reservation.get("preview_fallback") is True
+        recovery_request = reservation.get("audio_recovery_request_id") is not None
+        fallback = ((preview_part and reservation.get("preview_fallback") is True)
+                    or (recovery_request and reservation.get("recovery_fallback") is True))
         if fallback:
-            prefix = reservation.get("preview_fallback_prefix")
-            if (not isinstance(prefix, str)
-                    or len(prefix) + 2 > FALLBACK_PREFIX_ALLOWANCE):
-                raise ValueError("preview fallback prefix is invalid")
-            body = f"{prefix}\n\n{body}"
+            if recovery_request:
+                fallback_body = reservation.get("recovery_fallback_body")
+                if not isinstance(fallback_body, str) or not fallback_body.strip():
+                    raise ValueError("audio recovery fallback body is invalid")
+                body = fallback_body
+            else:
+                prefix = reservation.get("preview_fallback_prefix")
+                if (not isinstance(prefix, str)
+                        or len(prefix) + 2 > FALLBACK_PREFIX_ALLOWANCE):
+                    raise ValueError("preview fallback prefix is invalid")
+                body = f"{prefix}\n\n{body}"
         retry_after = None
         try:
             presentation = delivery_presentation(
@@ -283,6 +291,11 @@ class TelegramNotificationPublisher:
                     reply_id = reservation.get("preview_reply_to_message_id")
                     if type(reply_id) is not int or reply_id < 1:
                         raise ValueError("preview reply target is invalid")
+                    kwargs["reply_to_message_id"] = reply_id
+                elif recovery_request and not fallback:
+                    reply_id = reservation.get("recovery_reply_to_message_id")
+                    if type(reply_id) is not int or reply_id < 1:
+                        raise ValueError("audio recovery reply target is invalid")
                     kwargs["reply_to_message_id"] = reply_id
                 if preview_part and presentation is not None:
                     raise ValueError("audio preview replies must use plain text")
@@ -313,7 +326,8 @@ class TelegramNotificationPublisher:
         except TelegramAPIError as exc:
             if exc.category == "not_modified" and not reservation["is_send"]:
                 outcome = "edited"
-            elif exc.category == "reply_target_missing" and preview_part and not fallback:
+            elif exc.category == "reply_target_missing" and not fallback and (
+                    preview_part or recovery_request):
                 outcome = "reply_target_missing"
             elif exc.category == "not_modified":
                 outcome = "rejected"

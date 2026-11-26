@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 
 from tests.services.connectors.telegram.test_audio_preview import (
-    WEBHOOK_SECRET,
     _PreviewSystem,
     _accepted_draft,
     _forward,
@@ -69,7 +68,7 @@ def _drain_new_durable_work(
                 or not isinstance(body.get("outbox_id"), str)):
             continue
         outbox_id = body["outbox_id"]
-        if outbox_id.startswith("tgaudiocheck-"):
+        if outbox_id.startswith("tgaudiocheck"):
             continue
         record = system._get_outbox_record(system.db, outbox_id)
         if record is None:
@@ -91,24 +90,14 @@ def _drain_new_durable_work(
             and isinstance(task.get("body"), dict)
             and task["body"].get("target_kind") == "telegram_dispatch"
             and isinstance(task["body"].get("outbox_id"), str)
-            and not task["body"]["outbox_id"].startswith("tgaudiocheck-")
+            and not task["body"]["outbox_id"].startswith("tgaudiocheck")
         ]
         assert not immediate, "bounded drainage left immediate recovery work unprocessed"
 
 
 def _recovery_app(system: _PreviewSystem):
-    """Use create_app's managed production queue worker for recovery tasks."""
-    from services.connectors.telegram.app.main import create_app
-
-    app = create_app(
-        intake=system.intake,
-        webhook_secret=WEBHOOK_SECRET,
-        notification_publisher=system.notification_publisher,
-        oidc_verifier=lambda _token: type("Identity", (), {"authorized": True})(),
-        telegram_enabled=True,
-    )
-    system.apps.append(app)
-    return app
+    """Exercise the opt-in T021 worker through the authenticated dispatch route."""
+    return system.add_worker_app()
 
 
 def _accept_mixed_sources(system: _PreviewSystem, app) -> tuple[str, str]:
@@ -278,6 +267,345 @@ def test_named_expiry_check_sends_one_addressed_request_for_the_started_middle_v
     assert expected_original_time in prompt.get("text", "")
     assert "dialog #1" in prompt.get("text", "").lower()
     assert _button_data(prompt, "Resend audio")
+    assert "original telegram message may no longer be available" not in prompt.get("text", "").lower()
+    request_rows = [snapshot.to_dict() for snapshot in system.db.collection(
+        "telegram_audio_recovery_requests",
+    ).stream()]
+    request = next(row for row in request_rows if row.get("source_id") == 102)
+    assert request.get("draft_id") == draft_id and request.get("input_epoch") == 1
+    assert "forward_stage" not in request
+    assert request.get("source_binding", {}).get("chat_id") == CHAT_ID
+    assert request.get("source_binding", {}).get("thread_id") == THREAD_ID
+    assert request.get("source_binding", {}).get("reply_to_message_id") == 102
+    notification = system.repository.get_notification(request["notification_id"])
+    assert notification.get("draft_id") == draft_id
+
+
+@pytest.mark.offline
+def test_missing_native_reply_falls_back_immediately_with_bounded_ledger(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A definitive missing source reply immediately retries the saved fallback."""
+    import httpx
+    import json
+
+    system = _system(firestore_fake, sdk_fakes, monkeypatch)
+    app = _recovery_app(system)
+    context_id, draft_id = _accept_mixed_sources(system, app)
+    requests: list[dict[str, Any]] = []
+
+    def telegram_script(request):
+        if request.url.path.endswith("/sendMessage"):
+            payload = json.loads(request.content)
+            has_resend_button = any(
+                button.get("text") == "Resend audio"
+                for row in payload.get("reply_markup", {}).get("inline_keyboard", [])
+                for button in row if isinstance(button, dict)
+            )
+            if "reply_parameters" in payload and has_resend_button:
+                requests.append(payload)
+                if len(requests) == 1:
+                    return httpx.Response(400, json={
+                        "ok": False, "error_code": 400,
+                        "description": "Bad Request: replied message not found",
+                    })
+        return None
+
+    _script_telegram_http(system, telegram_script)
+    _expire_started_input(system, app, context_id, draft_id)
+    assert len(requests) == 1
+    assert requests[0]["reply_parameters"]["message_id"] == 102
+    def has_resend_button(payload):
+        return any(
+            button.get("text") == "Resend audio"
+            for row in payload.get("reply_markup", {}).get("inline_keyboard", [])
+            for button in row if isinstance(button, dict)
+        )
+
+    fallback_sends = [payload for method, payload in system.sent
+                      if method == "sendMessage" and has_resend_button(payload)]
+    assert len(fallback_sends) == 1
+    assert "original message is unavailable" in fallback_sends[0]["text"].lower()
+    assert "position 2 of 3" in fallback_sends[0]["text"].lower()
+    assert "reply_parameters" not in fallback_sends[0]
+    assert _button_data(fallback_sends[0], "Resend audio")
+    request_row = next(row for row in (snapshot.to_dict() for snapshot in
+                       system.db.collection("telegram_audio_recovery_requests").stream())
+                       if row.get("source_id") == 102)
+    notification = system.repository.get_notification(request_row["notification_id"])
+    assert notification.get("recovery_reply_target_missing") is True
+    assert notification.get("state") == "delivered"
+
+
+@pytest.mark.offline
+def test_expired_lease_before_input_start_requeues_one_first_download(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A lease-only crash repeats the same epoch's first download without prompting."""
+    system = _system(firestore_fake, sdk_fakes, monkeypatch)
+    app = _recovery_app(system)
+    context_id, draft_id = _accept_mixed_sources(system, app)
+    lease = system.repository.claim_audio_source_work(
+        context_id, draft_id, 102, 1, owner="stopped-before-input", now=system.clock(),
+    )
+    assert lease is not None
+    system.publisher.publish(lease.lease_check_outbox_id)
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+    retry_store = system.repository.audio_source_retry_store(lease)
+    reserved = retry_store.reserve_attempt(
+        operation_id=audio_source_operation_id(context_id, draft_id, 102, 1),
+        stage_key="transcribe", owner=lease.owner, fence=lease.fence,
+        attempt_id="stopped-before-input-attempt", now=system.clock(),
+    )
+    assert reserved is not None and reserved.in_flight_attempt_id == "stopped-before-input-attempt"
+    source_before = next(row for row in system.repository.list_messages(context_id, draft_id)
+                         if row.get("message_id") == 102)
+    assert source_before.get("input_started_at") is None
+
+    system.clock.advance(lease.rpc_deadline_at.timestamp() - system.clock().timestamp() + 1)
+    _queue_transcript(sdk_fakes, "recovered B")
+    task_start = len(system.tasks)
+    check = system._record_payload(lease.lease_check_outbox_id)
+    response = asyncio.run(system.post(app, "/internal/dispatch", check))
+    assert response.status_code == 200, response.text
+    replay = asyncio.run(system.post(app, "/internal/dispatch", check))
+    assert replay.status_code == 200, replay.text
+    _drain_new_durable_work(system, app, task_start)
+
+    source = next(row for row in system.repository.list_messages(context_id, draft_id)
+                  if row.get("message_id") == 102)
+    assert source.get("audio_input_state") == "transcribed"
+    assert source.get("transcription_text") == "recovered B"
+    assert len([request for request in system.audio_requests if request[0] == "getFile"]) == 1
+    transcript_replies = [payload for method, payload in system.sent
+                          if method == "sendMessage"
+                          and payload.get("reply_parameters", {}).get("message_id") == 102]
+    assert len(transcript_replies) == 1
+    assert transcript_replies[0].get("text") == "recovered B"
+    assert not any(
+        button.get("text") == "Resend audio"
+        for payload in transcript_replies
+        for row in payload.get("reply_markup", {}).get("inline_keyboard", [])
+        for button in row if isinstance(button, dict)
+    )
+
+
+@pytest.mark.offline
+def test_lost_restart_enqueue_replays_same_outbox_through_protected_route(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A lost first-download publication returns 503 and retries its exact outbox."""
+    from services.connectors.telegram.app.main import _DurableOutboxPublisher
+
+    system = _system(firestore_fake, sdk_fakes, monkeypatch)
+    app = _recovery_app(system)
+    context_id, draft_id = _accept_mixed_sources(system, app)
+    lease = system.repository.claim_audio_source_work(
+        context_id, draft_id, 102, 1, owner="enqueue-recovery-owner", now=system.clock(),
+    )
+    assert lease is not None
+    system.publisher.publish(lease.lease_check_outbox_id)
+    system.clock.advance(lease.rpc_deadline_at.timestamp() - system.clock().timestamp() + 1)
+    original_publish = _DurableOutboxPublisher.publish
+    attempts: list[str] = []
+
+    def lose_first_restart(self, outbox_id):
+        if outbox_id.startswith("tgaudiorestart-"):
+            attempts.append(outbox_id)
+            if len(attempts) == 1:
+                raise RuntimeError("synthetic enqueue failure")
+        return original_publish(self, outbox_id)
+
+    monkeypatch.setattr(_DurableOutboxPublisher, "publish", lose_first_restart)
+    check = system._record_payload(lease.lease_check_outbox_id)
+    first = asyncio.run(system.post(app, "/internal/dispatch", check))
+    assert first.status_code == 503
+    replay = asyncio.run(system.post(app, "/internal/dispatch", check))
+    assert replay.status_code == 200, replay.text
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+
+    _queue_transcript(sdk_fakes, "recovered B")
+    _drain_new_durable_work(system, app, len(system.tasks) - 1)
+    source = next(row for row in system.repository.list_messages(context_id, draft_id)
+                  if row.get("message_id") == 102)
+    assert source.get("transcription_text") == "recovered B"
+    assert len([request for request in system.audio_requests if request[0] == "getFile"]) == 1
+
+
+@pytest.mark.offline
+def test_second_prestart_owner_gets_its_own_restart_after_expiry(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A prior restart does not mask the next owner's distinct expired fence."""
+    system = _system(firestore_fake, sdk_fakes, monkeypatch)
+    app = _recovery_app(system)
+    context_id, draft_id = _accept_mixed_sources(system, app)
+    old = system.repository.claim_audio_source_work(
+        context_id, draft_id, 102, 1, owner="first-stopped-owner", now=system.clock(),
+    )
+    assert old is not None
+    system.publisher.publish(old.lease_check_outbox_id)
+    system.clock.advance(old.rpc_deadline_at.timestamp() - system.clock().timestamp() + 1)
+    first = asyncio.run(system.post(
+        app, "/internal/dispatch", system._record_payload(old.lease_check_outbox_id),
+    ))
+    assert first.status_code == 200, first.text
+    first_restart_id = next(
+        task["body"]["outbox_id"] for task in reversed(system.tasks)
+        if task.get("body", {}).get("outbox_id", "").startswith("tgaudiorestart-")
+    )
+
+    second_owner = system.repository.claim_audio_source_work(
+        context_id, draft_id, 102, 1, owner="second-stopped-owner", now=system.clock(),
+    )
+    assert second_owner is not None and second_owner.fence > old.fence
+    system.publisher.publish(second_owner.lease_check_outbox_id)
+    system.clock.advance(second_owner.rpc_deadline_at.timestamp() - system.clock().timestamp() + 1)
+    before_stale = len(system.tasks)
+    stale = asyncio.run(system.post(
+        app, "/internal/dispatch", system._record_payload(old.lease_check_outbox_id),
+    ))
+    assert stale.status_code == 200, stale.text
+    assert len(system.tasks) == before_stale, "old recovery must not publish a newer owner's work"
+
+    second = asyncio.run(system.post(
+        app, "/internal/dispatch",
+        system._record_payload(second_owner.lease_check_outbox_id),
+    ))
+    assert second.status_code == 200, second.text
+    restart_ids = [task["body"]["outbox_id"] for task in system.tasks
+                   if task.get("body", {}).get("outbox_id", "").startswith("tgaudiorestart-")]
+    assert len(set(restart_ids)) == 2
+    assert first_restart_id in restart_ids
+
+
+@pytest.mark.offline
+def test_named_check_waits_for_rpc_deadline_and_replays_same_successor(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """The first check never cuts off a protected RPC and reuses its successor ID."""
+    system = _system(firestore_fake, sdk_fakes, monkeypatch)
+    app = _recovery_app(system)
+    context_id, draft_id = _accept_mixed_sources(system, app)
+    lease = system.repository.claim_audio_source_work(
+        context_id, draft_id, 102, 1, owner="slow-rpc-owner", now=system.clock(),
+    )
+    assert lease is not None
+    system.publisher.publish(lease.lease_check_outbox_id)
+    assert system.repository.mark_audio_input_started(lease, now=system.clock())
+
+    system.clock.advance(lease.expires_at.timestamp() - system.clock().timestamp() + 1)
+    check = system._record_payload(lease.lease_check_outbox_id)
+    first = asyncio.run(system.post(app, "/internal/dispatch", check))
+    assert first.status_code == 200, first.text
+    latest = system.repository.current_audio_source_lease(
+        context_id, draft_id, 102, 1, now=system.clock(),
+    )
+    assert latest is None  # lease expired; the RPC deadline still protects the source
+    pending_checks = [row.to_dict() for row in system.db.collection(
+        "telegram_audio_source_checks",
+    ).stream()]
+    successors = [row for row in pending_checks
+                  if row.get("outbox_id") != lease.lease_check_outbox_id
+                  and row.get("rpc_deadline_at") == lease.rpc_deadline_at]
+    assert len(successors) == 1
+    successor_id = successors[0]["outbox_id"]
+    successor_record = system._get_outbox_record(system.db, successor_id)
+    assert successor_record is not None
+    assert successor_record.schedule_at == lease.rpc_deadline_at
+    before_replay = len(system.tasks)
+    replay = asyncio.run(system.post(app, "/internal/dispatch", check))
+    assert replay.status_code == 200, replay.text
+    replay_tasks = system.tasks[before_replay:]
+    assert all(task.get("body", {}).get("outbox_id") == successor_id for task in replay_tasks)
+    assert not [row for method, row in system.sent
+                if method == "sendMessage" and row.get("reply_parameters", {}).get(
+                    "message_id",
+                ) == 102]
+    system.clock.advance(lease.rpc_deadline_at.timestamp() - system.clock().timestamp() + 1)
+    before_due = len(system.tasks)
+    due = asyncio.run(system.post(
+        app, "/internal/dispatch", system._record_payload(successor_id),
+    ))
+    assert due.status_code == 200, due.text
+    _drain_new_durable_work(system, app, before_due)
+    prompt, _prompt_id = _send_message_for_source(system, 102)
+    assert "Resend audio" in prompt.get("text", "")
+
+
+@pytest.mark.offline
+def test_stale_named_check_cannot_release_a_new_source_owner(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """An expired task cannot clear a slot after a newer fence takes ownership."""
+    system = _system(firestore_fake, sdk_fakes, monkeypatch)
+    app = _recovery_app(system)
+    context_id, draft_id = _accept_mixed_sources(system, app)
+    old = system.repository.claim_audio_source_work(
+        context_id, draft_id, 102, 1, owner="old-owner", now=system.clock(),
+    )
+    assert old is not None
+    system.publisher.publish(old.lease_check_outbox_id)
+    system.clock.advance(old.rpc_deadline_at.timestamp() - system.clock().timestamp() + 1)
+    current = system.repository.claim_audio_source_work(
+        context_id, draft_id, 102, 1, owner="new-owner", now=system.clock(),
+    )
+    assert current is not None and current.fence > old.fence
+
+    response = asyncio.run(system.post(
+        app, "/internal/dispatch", system._record_payload(old.lease_check_outbox_id),
+    ))
+    assert response.status_code == 200, response.text
+    source = next(row for row in system.repository.list_messages(context_id, draft_id)
+                  if row.get("message_id") == 102)
+    assert source["audio_processing"]["owner"] == "new-owner"
+    assert source["audio_processing"]["fence"] == current.fence
+    slot = system.db.collection("telegram_audio_processing_slots").document(
+        current.slot_id,
+    ).get().to_dict()
+    assert slot["owner"] == "new-owner" and slot["fence"] == current.fence
+
+
+@pytest.mark.offline
+def test_named_check_short_circuits_a_verified_transcript(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A valid committed checkpoint prevents recovery after a late lease check."""
+    import hashlib
+
+    system = _system(firestore_fake, sdk_fakes, monkeypatch)
+    app = _recovery_app(system)
+    context_id, draft_id = _accept_mixed_sources(system, app)
+    lease = system.repository.claim_audio_source_work(
+        context_id, draft_id, 102, 1, owner="transcript-owner", now=system.clock(),
+    )
+    assert lease is not None
+    system.publisher.publish(lease.lease_check_outbox_id)
+    assert system.repository.mark_audio_input_started(lease, now=system.clock())
+    text = "already checkpointed"
+    source_ref = (system.db.collection("telegram_sessions").document(context_id)
+                  .collection("drafts").document(draft_id).collection("messages").document("102"))
+    source = source_ref.get().to_dict()
+    source.update({
+        "audio_input_state": "transcribed", "transcription_state": "completed",
+        "transcription_text": text,
+        "transcription_digest": hashlib.sha256(text.encode()).hexdigest(),
+        "transcription_byte_length": len(text.encode()),
+    })
+    source_ref.set(source)
+    system.clock.advance(lease.rpc_deadline_at.timestamp() - system.clock().timestamp() + 1)
+
+    response = asyncio.run(system.post(
+        app, "/internal/dispatch", system._record_payload(lease.lease_check_outbox_id),
+    ))
+    assert response.status_code == 200, response.text
+    assert source_ref.get().to_dict().get("transcription_text") == text
+    assert source_ref.get().to_dict().get("audio_input_state") == "transcribed"
+    assert not [request for request in system.audio_requests if request[0] == "getFile"]
+    assert not [payload for method, payload in system.sent
+                if method == "sendMessage" and payload.get("reply_parameters", {}).get(
+                    "message_id",
+                ) == 102]
 
 
 @pytest.mark.offline
@@ -859,18 +1187,28 @@ def test_known_invalid_retry_requests_corrected_file_and_never_recognizes_invali
     context_id, draft_id = _accepted_draft(system, [301, 302, 303])
     system.drain_deliveries()
 
-    original_mock_transport = httpx.MockTransport
+    from core.integrations.gemini.client import make_client
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+    from services.connectors.telegram.client import TelegramClient
+    from tests.services.connectors.telegram.test_audio_preview import BOT_TOKEN
 
-    def invalid_original_audio(handler):
-        def dispatch(request):
-            if request.method == "GET" and request.url.path.endswith("/voice/invalid-carrier.ogg"):
-                return httpx.Response(200, content=b"not an OGG audio stream",
-                                      headers={"content-type": "audio/ogg"})
-            return handler(request)
+    adapter = system.worker_adapters[-1]
+    adapter.worker = TelegramAudioPreviewRuntime(
+        repository=system.repository, telegram_client=TelegramClient(BOT_TOKEN),
+        gemini_client_factory=make_client, clock=system.clock,
+    )
+    audio_http = adapter.worker.telegram_client._http
+    base_handler = audio_http._transport.handler
 
-        return original_mock_transport(dispatch)
+    def invalid_original_audio(request):
+        if request.method == "GET" and request.url.path.endswith("/voice/invalid-carrier.ogg"):
+            return httpx.Response(200, content=b"not an OGG audio stream",
+                                  headers={"content-type": "audio/ogg"})
+        return base_handler(request)
 
-    monkeypatch.setattr(httpx, "MockTransport", invalid_original_audio)
+    adapter.worker.telegram_client._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(invalid_original_audio),
+    )
     assert system.dispatch_source(302, app).status_code == 200
     first_gemini_calls = [event for event in sdk_fakes.trace
                           if event.get("boundary") == "gemini"

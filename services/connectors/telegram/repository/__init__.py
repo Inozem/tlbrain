@@ -17,6 +17,7 @@ from services.connectors.telegram.repository._commands import _TelegramCommandMi
 from services.connectors.telegram.repository._clarifications import _TelegramClarificationMixin
 from services.connectors.telegram.repository._annotations import _TelegramAnnotationMixin
 from services.connectors.telegram.repository._audio_preview import _TelegramAudioPreviewMixin
+from services.connectors.telegram.repository._audio_recovery import _TelegramAudioRecoveryMixin
 from services.connectors.telegram.repository._conversations import _TelegramConversationMixin
 from services.connectors.telegram.repository._drafts import _TelegramDraftMixin
 from services.connectors.telegram.repository._intake import _TelegramIntakeMixin
@@ -30,6 +31,7 @@ class TelegramRepository(
     _TelegramCommandMixin,
     _TelegramAnnotationMixin,
     _TelegramAudioPreviewMixin,
+    _TelegramAudioRecoveryMixin,
     _TelegramNotificationMixin,
     _TelegramDraftMixin,
     _TelegramConversationMixin,

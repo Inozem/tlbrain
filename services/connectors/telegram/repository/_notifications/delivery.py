@@ -303,6 +303,8 @@ class _NotificationDeliveryMixin:
             updates["presentation"] = None
         if data.get("preview_part") is True:
             updates["preview_current_fallback"] = bool(data.get("preview_reply_target_missing"))
+        if data.get("audio_recovery_request_id") is not None:
+            updates["recovery_current_fallback"] = bool(data.get("recovery_reply_target_missing"))
         numbered_revision = data.get("receipt_numbered_revision")
         numbered_body = isinstance(data.get("body"), str) and data["body"].startswith("Dialog #")
         updates["attempt_receipt_ack_revision"] = (
@@ -362,6 +364,8 @@ class _NotificationDeliveryMixin:
         transaction.update(ref, updates)
         return {**data, **updates, "reserved": True, "attempt_id": attempt_id,
                 "attempt_revision": revision, "is_send": is_send,
+                **({"recovery_fallback": bool(data.get("recovery_reply_target_missing"))}
+                   if data.get("audio_recovery_request_id") is not None else {}),
                 **({"preview_retry_action_id": retry_action_id,
                    "preview_fallback": bool(data.get("preview_reply_target_missing"))}
                    if data.get("preview_part") is True else {}),
@@ -554,10 +558,13 @@ class _NotificationDeliveryMixin:
         if (data.get("preview_part") is True
                 and data.get("preview_current_retry_action_id") != retry_action_id):
             return False
+        recovery_reply = data.get("audio_recovery_request_id") is not None
         if outcome == "reply_target_missing" and (
-                data.get("preview_part") is not True
-                or data.get("preview_current_fallback") is True
-                or data.get("preview_reply_target_missing") is True):
+                (data.get("preview_part") is not True and not recovery_reply)
+                or (data.get("preview_part") is True and (
+                    data.get("preview_current_fallback") is True
+                    or data.get("preview_reply_target_missing") is True))
+                or (recovery_reply and data.get("recovery_reply_target_missing") is True)):
             raise ValueError("missing Reply target requires the current native preview send")
         if (data.get("in_flight_attempt_id") != attempt_id
                 or data.get("attempt_revision") != revision
@@ -727,7 +734,10 @@ class _NotificationDeliveryMixin:
             and not settlement.stale_revision
         )
         if outcome == "reply_target_missing":
-            updates["preview_reply_target_missing"] = True
+            if data.get("audio_recovery_request_id") is not None:
+                updates["recovery_reply_target_missing"] = True
+            else:
+                updates["preview_reply_target_missing"] = True
         if exhausted or (definitive_send_rejection and outcome != "reply_target_missing"):
             terminal = (
                 ("delivery_unknown" if data.get("unknown_send_outcome") or outcome == "unknown"

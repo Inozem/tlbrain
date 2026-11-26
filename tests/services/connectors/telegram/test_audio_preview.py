@@ -373,7 +373,14 @@ class _PreviewSystem:
                     )
                 outcome = self.worker.handle_task(work)
                 outcome = await outcome if hasattr(outcome, "__await__") else outcome
-                system.publish_existing_preview_parts(work)
+                if (isinstance(work, dict)
+                        and isinstance(work.get("outbox_id"), str)
+                        and work["outbox_id"].startswith("tgaudiocheck-")
+                        and getattr(outcome, "retryable", False)):
+                    from fastapi import HTTPException
+                    raise HTTPException(status_code=503, detail="Recovery dispatch pending")
+                if all(name in work for name in ("draft_id", "source_id")):
+                    system.publish_existing_preview_parts(work)
                 context_id = task.get("context_id")
                 context = (system.db.collection("telegram_sessions").document(context_id)
                            .get().to_dict() or {}) if isinstance(context_id, str) else {}
@@ -419,13 +426,31 @@ class _PreviewSystem:
                 or payload.get("target_kind") != OutboxTargetKind.TELEGRAM_DISPATCH.value
                 or payload.get("notification_id") is not None
                 or not isinstance(payload.get("context_id"), str)
-                or not isinstance(payload.get("operation_id"), str)):
+                or (not isinstance(payload.get("operation_id"), str)
+                    and not (isinstance(payload.get("outbox_id"), str)
+                             and payload["outbox_id"].startswith("tgaudiocheck-")))):
             return None
         record = get_outbox_record(self.db, payload.get("outbox_id"))
         if (record is None or record.target_kind is not OutboxTargetKind.TELEGRAM_DISPATCH
                 or record.context_id != payload.get("context_id")
                 or record.operation_id != payload.get("operation_id")
                 or record.notification_id is not None):
+            return None
+        if record.operation_id is None and record.outbox_id.startswith("tgaudiocheck-"):
+            check = self.repository.get_audio_lease_check(record.outbox_id)
+            if (not isinstance(check, dict) or check.get("context_id") != record.context_id
+                    or check.get("outbox_id") != record.outbox_id):
+                return None
+            draft = self.repository.get_draft(check["context_id"], check["draft_id"])
+            source = next((row for row in self.repository.list_messages(
+                check["context_id"], check["draft_id"],
+            ) if row.get("message_id") == check["source_id"]), None)
+            if (not isinstance(draft, dict) or draft.get("audio_preview_version") != 1
+                    or not isinstance(source, dict)
+                    or source.get("input_epoch") != check.get("input_epoch")):
+                return None
+            return payload
+        if record.operation_id is None:
             return None
         context_ref = self.db.collection("telegram_sessions").document(record.context_id)
         for draft_snapshot in context_ref.collection("drafts").stream():
