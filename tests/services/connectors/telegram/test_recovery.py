@@ -27,7 +27,9 @@ from core.integrations.firestore.save_intents import SAVE_INTENTS_COLLECTION
 from core.integrations.firestore.operation_queue import (
     QueueOperationRetryStore,
     claim_head,
+    complete_head,
     get_operation,
+    release_head,
 )
 from core.integrations.firestore.telegram_recovery import FirestoreTelegramQueueRecoveryStore
 from core.operations.models import OperationOrigin
@@ -545,8 +547,9 @@ def test_telegram_stage_failure_budget_is_three_physical_single_attempt_calls(
     assert stage_after_status.failures == 3
 
 
+@pytest.mark.parametrize("first_lookup", ["empty", "error"])
 def test_explicit_retry_of_unknown_create_keeps_original_gate_and_reconciles_only(
-    firestore_fake, sdk_fakes,
+    firestore_fake, sdk_fakes, monkeypatch, first_lookup,
 ):
     from core.dialogs.saving import accept_save, advance_save
     from core.integrations.firestore.operations import fail_operation
@@ -558,6 +561,7 @@ def test_explicit_retry_of_unknown_create_keeps_original_gate_and_reconciles_onl
     from core.integrations.google_drive.files import DriveCreateError
     from core.operations.models import OperationError
     from tests.fixtures.sdk_fakes import fake_discovery_build
+    import tests.fixtures.sdk_fakes as fake_sdk
 
     repository, client, context_id, draft_id, original_id, intent_id = (
         _seed_failed_draft(firestore_fake, update_id=77)
@@ -587,7 +591,40 @@ def test_explicit_retry_of_unknown_create_keeps_original_gate_and_reconciles_onl
         client, original_id, owner="original-save", now=NOW, lease_seconds=600,
     )
     assert original_lease is not None
-    sdk_fakes.drive.queue("files.create", error=RuntimeError("lost create response"))
+    # Model the provider persisting the document and its immutable marker even
+    # though the client loses the create response. Later reconciliation reads
+    # this provider-owned state through the ordinary Drive marker query.
+    created_by_provider = []
+    marker_reads = 0
+    execute_script = fake_sdk._script
+
+    def drive_with_lost_create_response(boundary, operation):
+        nonlocal marker_reads
+        if boundary == "drive" and operation == "files.create":
+            request = fake_sdk._STATE.trace[-1]
+            body = request.get("arguments", {}).get("body", {})
+            marker = body.get("appProperties", {}).get("tlbrain_save_id")
+            assert marker == intent_id
+            created_by_provider.append({
+                "id": "provider-created-before-lost-response",
+                "mimeType": "application/vnd.google-apps.document",
+                "parents": body.get("parents"),
+                "trashed": False,
+                "appProperties": {"tlbrain_save_id": marker},
+            })
+            raise RuntimeError("lost create response after provider commit")
+        if boundary == "drive" and operation == "files.list":
+            marker_reads += 1
+            if marker_reads == 1:
+                # The numbered retry's lookup is empty or unavailable; either
+                # outcome keeps the original intent unresolved.
+                if first_lookup == "error":
+                    raise RuntimeError("synthetic marker lookup outage")
+                return {"files": []}
+            return {"files": list(created_by_provider)}
+        return execute_script(boundary, operation)
+
+    monkeypatch.setattr(fake_sdk, "_script", drive_with_lost_create_response)
     with pytest.raises(DriveCreateError):
         advance_save(
             client, original_id, owner="original-save", fence=original_lease.fence, now=NOW,
@@ -663,8 +700,8 @@ def test_explicit_retry_of_unknown_create_keeps_original_gate_and_reconciles_onl
         client, retry_id, owner="explicit-retry", now=NOW, lease_seconds=600,
     )
     assert lease is not None
-    sdk_fakes.drive.queue("files.list", response={"files": []})
-    with pytest.raises(UnknownOutcome):
+    unresolved_lookup_error = RuntimeError if first_lookup == "error" else UnknownOutcome
+    with pytest.raises(unresolved_lookup_error):
         advance_save(
             client, retry_id, owner="explicit-retry", fence=lease.fence, now=NOW,
             folders={"folder-a": {"name": "Client", "parent_id": "root"}},
@@ -678,17 +715,12 @@ def test_explicit_retry_of_unknown_create_keeps_original_gate_and_reconciles_onl
     marker_queries = [row for row in sdk_fakes.trace if row["operation"] == "files.list"]
     assert len(create_calls) == 1
     assert len(marker_queries) == 1
+    assert len(created_by_provider) == 1
     assert intent_ref.get().to_dict()["state"] == "unknown"
     assert intent_ref.get().to_dict()["dispatch_operation_id"] == original_id
 
-    # A later positive marker read resolves that same in-flight create stage and
-    # lets the retry continue with the original document identity.
-    sdk_fakes.drive.queue("files.list", response={"files": [{
-        "id": "marker-reconciled-doc",
-        "mimeType": "application/vnd.google-apps.document",
-        "parents": ["folder-a"], "trashed": False,
-        "appProperties": {"tlbrain_save_id": intent_id},
-    }]})
+    # A later positive marker read resolves the same create stage. Filling is
+    # beyond this assertion; the fake provider does not supply document content.
     with pytest.raises(RuntimeError):
         advance_save(
             client, retry_id, owner="explicit-retry", fence=lease.fence, now=NOW,
@@ -701,9 +733,10 @@ def test_explicit_retry_of_unknown_create_keeps_original_gate_and_reconciles_onl
         )
     resolved_intent = intent_ref.get().to_dict()
     assert resolved_intent["state"] == "confirmed"
-    assert resolved_intent["doc_id"] == "marker-reconciled-doc"
-    assert get_shared_operation(client, retry_id).doc_id == "marker-reconciled-doc"
+    assert resolved_intent["doc_id"] == "provider-created-before-lost-response"
+    assert get_shared_operation(client, retry_id).doc_id == "provider-created-before-lost-response"
     assert len([row for row in sdk_fakes.trace if row["operation"] == "files.create"]) == 1
+    assert len([row for row in sdk_fakes.trace if row["operation"] == "files.list"]) == 2
     assert intent_ref.get().to_dict()["dispatch_operation_id"] == original_id
 
     from core.integrations.firestore.save_intents import _completion_operation_binding_matches
@@ -719,6 +752,618 @@ def test_explicit_retry_of_unknown_create_keeps_original_gate_and_reconciles_onl
         origin_binding=foreign_binding,
     ) is False
 
+
+@pytest.mark.parametrize(
+    "check_other_draft_ready_first", [False, True],
+    ids=["fresh-legacy-save", "other-draft-ready"],
+)
+def test_numbered_retry_of_legacy_audio_failure_prompts_recovery_without_creating(
+    firestore_fake, sdk_fakes, monkeypatch, check_other_draft_ready_first,
+):
+    """A confirmed pre-dispatch retry must recover its missing voice, not Save it."""
+    import hashlib
+    import json
+    import httpx
+    from tests.fixtures.telegram_audio_media import OGG_OPUS, queue_transcription
+
+    from core.integrations.firestore.outbox import (
+        OUTBOX_COLLECTION, get_outbox_record, task_payload,
+    )
+    from services.connectors.telegram.app.main import create_app
+    from services.connectors.telegram.client import TelegramClient
+    from services.connectors.telegram.models import TelegramContext
+    from services.connectors.telegram.notifications import TelegramNotificationPublisher
+    from services.connectors.telegram.repository import SESSIONS, TelegramRepository
+    from services.connectors.telegram.sessions import process_operation
+    from types import SimpleNamespace
+    from tests.services.connectors.telegram.test_failed_drafts import (
+        _document, _seed_failed_draft,
+    )
+
+    sent = []
+    available_file_ids = set()
+
+    def telegram_request(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        sent.append((method, request.content))
+        if method == "getFile":
+            file_id = json.loads(request.content).get("file_id")
+            if file_id in available_file_ids:
+                return httpx.Response(200, json={
+                    "ok": True, "result": {"file_id": file_id, "file_path": f"voice/{file_id}.ogg"},
+                })
+            return httpx.Response(400, json={
+                "ok": False, "error_code": 400, "description": "file unavailable",
+            })
+        if "/file/bot" in request.url.path:
+            return httpx.Response(200, content=OGG_OPUS, headers={"content-type": "audio/ogg"})
+        return httpx.Response(200, json={
+            "ok": True, "result": {"message_id": 900 + len(sent)},
+        })
+
+    original_client_init = TelegramClient.__init__
+
+    def telegram_client_init(self, token, *, http_client=None, timeout=30.0):
+        return original_client_init(
+            self, token,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(telegram_request)),
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(TelegramClient, "__init__", telegram_client_init)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:synthetic-recovery-token")
+    legacy_control = {}
+    original_accept_forward = TelegramRepository.accept_forward
+    original_accept_command = TelegramRepository.accept_command
+    legacy_publisher = None
+
+    def accept_forward_with_owner(self, *args, **kwargs):
+        nonlocal legacy_publisher
+        kwargs.setdefault("user_id", 7)
+        result = original_accept_forward(self, *args, **kwargs)
+        legacy_publisher = TelegramNotificationPublisher(
+            self, TelegramClient("123456:synthetic-recovery-token"),
+            clock=lambda: NOW + timedelta(seconds=10),
+        )
+        # This is the first actual draft_ack receipt from the historical intake.
+        assert _run(legacy_publisher.publish(result.notification_id)) in {"delivered", "pending"}
+        return result
+
+    def accept_command_with_real_save_card(self, *args, **kwargs):
+        command = kwargs.get("command")
+        if getattr(command, "text", None) == "save" and legacy_publisher is not None:
+            context = self.get_context("42_11")
+            notification_id = context.get("latest_receipt_notification_id") if context else None
+            if notification_id:
+                assert _run(legacy_publisher.publish(notification_id)) in {"delivered", "pending"}
+                card = self.get_notification(notification_id)
+                if isinstance(card, dict):
+                    legacy_control.update(card)
+        return original_accept_command(self, *args, **kwargs)
+
+    monkeypatch.setattr(TelegramRepository, "accept_forward", accept_forward_with_owner)
+    monkeypatch.setattr(TelegramRepository, "accept_command", accept_command_with_real_save_card)
+    repository, client, context_id, draft_id, previous_id, intent_id = (
+        _seed_failed_draft(firestore_fake, update_id=177, core_accepted=False)
+    )
+    monkeypatch.setattr(TelegramRepository, "accept_forward", original_accept_forward)
+    monkeypatch.setattr(TelegramRepository, "accept_command", original_accept_command)
+    assert legacy_control.get("receipt_control_token")
+    assert legacy_control["message_id"]
+    assert legacy_control["reply_markup"]["inline_keyboard"][0][0]["text"] == "Save"
+    draft_ref = _document(client, f"{SESSIONS}/{context_id}/drafts/{draft_id}")
+    draft = draft_ref.get().to_dict()
+    assert "audio_preview_version" not in draft
+    assert draft["dialog_number"] == 1
+    source_id = draft["ordered_message_ids"][0]
+    source_ref = draft_ref.collection("messages").document(str(source_id))
+    source_before = source_ref.get().to_dict()
+    sibling_id = source_id + 1000
+    source_ref.update({
+        "audio_file_id": "unavailable-legacy-voice",
+        "file_unique_id": "legacy-voice-unique-id",
+        "mime_type": "audio/ogg",
+        "transcription_text": "",
+        "transcription_state": "failed",
+        "transcription_error_code": "unsupported_audio",
+    })
+    # Keep a confirmed sibling voice in the same frozen legacy composition. A
+    # retry must retain this checkpoint and only touch the missing source.
+    sibling_source = {
+        **source_before,
+        "message_id": sibling_id,
+        "intake_sequence": source_before["intake_sequence"] + 1,
+        "audio_file_id": "committed-sibling-voice",
+        "mime_type": "audio/ogg",
+        "transcription_text": "committed sibling transcript",
+        "transcription_state": "completed",
+        "transcription_error_code": None,
+    }
+    sibling_ref = draft_ref.collection("messages").document(str(sibling_id))
+    sibling_ref.set(sibling_source)
+    frozen_ids = [source_id, sibling_id]
+    frozen_digest = hashlib.sha256(json.dumps(
+        {"draft_id": draft_id, "message_ids": frozen_ids},
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    draft.update({"ordered_message_ids": frozen_ids, "manifest_digest": frozen_digest})
+    draft_ref.set(draft)
+    manifest_ref = _document(client, draft["manifest_ref"])
+    manifest = manifest_ref.get().to_dict()
+    manifest.update({"ordered_message_ids": frozen_ids, "manifest_digest": frozen_digest})
+    manifest_ref.set(manifest)
+    old_intent = draft["immutable_save_intent_id"]
+    original_binding = {
+        "message_id": source_id,
+        "received_at": source_before.get("received_at"),
+        "original_date": source_before.get("original_date"),
+        "intake_sequence": source_before.get("intake_sequence"),
+    }
+
+    # The old Save had no shared create intent, so this is a genuine
+    # pre-dispatch/proven-absent retry. Keep its immutable request in the same
+    # ledger location consumed by the ordinary managed Save runtime.
+    conversation_id = "telegram-global-" + hashlib.sha256(
+        f"{context_id}\0{intent_id}".encode(),
+    ).hexdigest()
+    previous_operation_ref = (
+        client.collection(SESSIONS).document(context_id)
+        .collection("operations").document(previous_id)
+    )
+    previous_operation_ref.collection("agent_requests").document("request").set({
+        "conversation_id": conversation_id,
+        "delivery_id": intent_id,
+        "request": {"_inline": "Save dialog."},
+    })
+
+    # Deliver the original draft acknowledgement before taking the unrelated
+    # collecting draft snapshot; the setup delivery may refresh its card.
+    monkeypatch.setattr("core.integrations.firestore.client.get_client", lambda: client)
+    monkeypatch.setattr("services.connectors.telegram.app.main._allowed_user_ids", lambda: {7})
+    for name, value in {
+        "TELEGRAM_BOT_TOKEN": "123456:synthetic-recovery-token",
+        "TELEGRAM_CONTROL_QUEUE": "pytest-telegram-control",
+        "TELEGRAM_CONTROL_URL": "https://telegram.pytest.invalid/internal/dispatch",
+        "TELEGRAM_DELIVERY_URL": "https://telegram.pytest.invalid/internal/deliver",
+        "CLOUD_TASKS_OIDC_AUDIENCE": "https://telegram.pytest.invalid",
+        "OIDC_AUDIENCE": "https://telegram.pytest.invalid",
+        "CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL": "worker@synthetic.invalid",
+        "OIDC_SERVICE_ACCOUNT_EMAIL": "worker@synthetic.invalid",
+        "ROOT_FOLDER_URL": "https://drive.google.com/drive/folders/pytest-synthetic-root",
+        "GOOGLE_REFRESH_TOKEN": "pytest-synthetic-refresh",
+        "GOOGLE_CLIENT_ID": "pytest-synthetic-client",
+        "GOOGLE_CLIENT_SECRET": "pytest-synthetic-secret",
+        "DIALOG_OPERATIONS_QUEUE": "pytest-dialog-operations-queue",
+        "VECTOR_SYNC_URL": "https://vector-sync.pytest.invalid",
+    }.items():
+        monkeypatch.setenv(name, value)
+    enqueued_tasks = []
+    enqueue = lambda **kwargs: enqueued_tasks.append(kwargs)
+    monkeypatch.setattr("core.integrations.cloud_tasks.client.enqueue_task", enqueue)
+    monkeypatch.setattr("core.operations.outbox.enqueue_task", enqueue)
+    app = create_app(
+        webhook_secret="synthetic-webhook-secret", telegram_enabled=True,
+        oidc_verifier=lambda _token: type("Identity", (), {"authorized": True})(),
+    )
+
+    async def post_task(payload):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://telegram.test",
+        ) as http:
+            return await http.post(
+                "/internal/dispatch", headers={"Authorization": "Bearer fake-task"},
+                json=payload,
+            )
+
+    for snapshot in client.collection(OUTBOX_COLLECTION).stream():
+        record = get_outbox_record(client, snapshot.id)
+        notification = (repository.get_notification(record.notification_id)
+                        if record is not None and record.notification_id else None)
+        if (record is not None and record.context_id == context_id
+                and isinstance(notification, dict)
+                and notification.get("kind") == "draft_ack"
+                and notification.get("draft_id") == draft_id):
+            acknowledgement = _run(post_task(task_payload(record)))
+            assert acknowledgement.status_code == 200, acknowledgement.text
+    assert repository.get_draft(context_id, draft_id).get("first_ack_confirmed_at") is not None
+
+    other = repository.accept_forward(
+        2188, chat_id=42, thread_id=11,
+        message={"message_id": 2288, "text": "other collecting draft"}, now=NOW,
+    )
+    for snapshot in client.collection(OUTBOX_COLLECTION).stream():
+        record = get_outbox_record(client, snapshot.id)
+        notification = (repository.get_notification(record.notification_id)
+                        if record is not None and record.notification_id else None)
+        if (record is not None and record.context_id == context_id
+                and isinstance(notification, dict)
+                and notification.get("kind") == "draft_ack"
+                and notification.get("draft_id") == other.draft_id):
+            acknowledgement = _run(post_task(task_payload(record)))
+            assert acknowledgement.status_code == 200, acknowledgement.text
+    other_before = repository.get_draft(context_id, other.draft_id)
+    other_messages_before = repository.list_messages(context_id, other.draft_id)
+    assert other_before["dialog_number"] == 2
+
+    request = repository.accept_command(
+        2177, chat_id=42, thread_id=11, user_id=7,
+        command=parse_command("Save dialog."), now=NOW,
+    )
+    request_lease = claim_head(
+        client, client.collection(SESSIONS).document(context_id),
+        owner="numbered-retry-request", now=NOW,
+    )
+    assert request_lease is not None and request_lease.operation_id == request.operation_id
+
+    async def route_retry(*, operation_id, **_kwargs):
+        assert operation_id == request.operation_id
+        return {"kind": "retry", "dialog_number": 1}
+
+    routed = _run(process_operation(
+        operation_id=request.operation_id,
+        context=TelegramContext(chat_id=42, thread_id=11),
+        text="Save dialog.", repository=repository, router=route_retry,
+        agent=lambda **_kwargs: "unused", notifications=SimpleNamespace(),
+        owner=request_lease.owner, fence=request_lease.fence, now=NOW,
+    ))
+    assert routed["status"] == "ok"
+    assert complete_head(
+        client, client.collection(SESSIONS).document(context_id),
+        operation_id=request.operation_id, owner=request_lease.owner,
+        fence=request_lease.fence, now=NOW,
+    ) is True
+    retry_receipt = client.collection(SESSIONS).document(context_id).collection(
+        "retry_requests").document(request.operation_id).get().to_dict()
+    retry_record = get_outbox_record(client, retry_receipt["outbox_id"])
+    assert retry_record is not None
+    retry_operation = client.collection(SESSIONS).document(context_id).collection(
+        "operations").document(routed["retry_operation_id"]).get().to_dict()
+    assert retry_operation["save_intent_id"] == old_intent
+    retry_operations = [
+        snapshot.to_dict() or {}
+        for snapshot in client.collection(SESSIONS).document(context_id)
+        .collection("operations").stream()
+        if snapshot.id.startswith("tgretry-")
+    ]
+    assert retry_operations == [retry_operation]
+    retry_manifest = _document(client, draft["manifest_ref"]).get().to_dict()
+    assert retry_manifest["ordered_message_ids"] == frozen_ids
+    assert retry_manifest["manifest_digest"] == frozen_digest
+    assert sibling_ref.get().to_dict()["transcription_text"] == "committed sibling transcript"
+
+    dispatched = _run(post_task(task_payload(retry_record)))
+    assert dispatched.status_code == 200, dispatched.text
+    assert dispatched.json()["status"] in {"processed", "noop"}
+
+    # These checks precede the first intentional red. The committed transcript
+    # is not re-read, recognized, or used to create a document; only the missing
+    # original carrier reaches Telegram, and its identity/order/time stay fixed.
+    get_file_calls = [json.loads(payload).get("file_id")
+                      for method, payload in sent if method == "getFile"]
+    assert len(get_file_calls) <= 1
+    assert set(get_file_calls) <= {"unavailable-legacy-voice"}
+    assert not [row for row in sdk_fakes.trace
+                if row.get("boundary") == "gemini"
+                and row.get("operation") == "generate_content"]
+    assert not [row for row in sdk_fakes.trace if row["operation"] == "files.create"]
+    source_after = source_ref.get().to_dict()
+    assert {key: source_after.get(key) for key in original_binding} == original_binding
+    assert source_after["transcription_text"] == ""
+    assert sibling_ref.get().to_dict()["transcription_text"] == "committed sibling transcript"
+    assert repository.get_draft(context_id, other.draft_id) == other_before
+    assert repository.list_messages(context_id, other.draft_id) == other_messages_before
+    stale_save_callback = repository.accept_receipt_save_callback(
+        3199, chat_id=42, user_id=7, thread_id=11,
+        message_id=legacy_control["message_id"],
+        control_token=legacy_control["receipt_control_token"], now=NOW + timedelta(seconds=20),
+    )
+    assert stale_save_callback.accepted is False
+
+    notification_snapshots = list(client.collection("notification_outbox").stream())
+    notifications = [(snapshot.id, snapshot.to_dict() or {})
+                     for snapshot in notification_snapshots]
+    recovery_prompts = [(notification_id, row) for notification_id, row in notifications
+                        if row.get("context_id") == context_id
+                        and row.get("draft_id") == draft_id
+                        and ("Resend audio" in str(row.get("body"))
+                             or "Retry transcription" in str(row.get("reply_markup")))]
+    assert recovery_prompts, "a legacy numbered retry must ask for its missing original voice"
+    assert "audio_preview_version" not in repository.get_draft(context_id, draft_id)
+
+    # Deliver the real addressed prompt through its canonical notification task.
+    prompt_notification_id, _prompt_row = recovery_prompts[-1]
+    prompt_record = next(
+        record for snapshot in client.collection(OUTBOX_COLLECTION).stream()
+        if (record := get_outbox_record(client, snapshot.id)) is not None
+        and record.context_id == context_id
+        and record.target_kind is OutboxTargetKind.TELEGRAM_DISPATCH
+        and record.notification_id == prompt_notification_id
+    )
+    prompt_delivery = _run(post_task(task_payload(prompt_record)))
+    assert prompt_delivery.status_code == 200, prompt_delivery.text
+    prompt_card = repository.get_notification(prompt_notification_id)
+    assert isinstance(prompt_card, dict) and prompt_card.get("message_id")
+
+    async def post_webhook(update):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://telegram.test",
+        ) as http:
+            return await http.post(
+                "/telegram/webhook",
+                headers={"X-Telegram-Bot-Api-Secret-Token": "synthetic-webhook-secret"},
+                json=update,
+            )
+
+    # The freeform Save is accepted while the legacy source is still waiting.
+    # Its real Telegram reply target and explicit #1 number preserve the exact
+    # draft binding; routing it must leave the create intent untouched.
+    from tests.services.connectors.telegram.test_audio_preview import _forward
+
+    early_save = repository.accept_command(
+        2176, chat_id=42, thread_id=11, user_id=7,
+        command=parse_command("Save dialog #1"),
+        reply_to_message_id=prompt_card["message_id"], now=NOW,
+    )
+    early_record = next(
+        record for snapshot in client.collection(OUTBOX_COLLECTION).stream()
+        if (record := get_outbox_record(client, snapshot.id)) is not None
+        and record.context_id == context_id
+        and record.target_kind is OutboxTargetKind.TELEGRAM_DISPATCH
+        and record.operation_id == early_save.operation_id
+    )
+    early_save_lease = claim_head(
+        client, client.collection(SESSIONS).document(context_id),
+        owner="early-legacy-save", now=NOW,
+    )
+    assert early_save_lease is not None and early_save_lease.operation_id == early_save.operation_id
+
+    async def route_early_save(*, operation_id, **_kwargs):
+        assert operation_id == early_save.operation_id
+        return {"kind": "save", "dialog_number": 1}
+
+    early_result = _run(process_operation(
+        operation_id=early_save.operation_id,
+        context=TelegramContext(chat_id=42, thread_id=11),
+        text="Save dialog #1", repository=repository, router=route_early_save,
+        agent=lambda **_kwargs: "unused", notifications=SimpleNamespace(),
+        owner=early_save_lease.owner, fence=early_save_lease.fence, now=NOW,
+    ))
+    assert early_result["confirmed"] is False
+    early_operation = (client.collection(SESSIONS).document(context_id)
+                       .collection("operations").document(early_save.operation_id).get().to_dict())
+    early_control = early_operation.get("route_control") or {}
+    early_command = client.document(
+        f"{SESSIONS}/{context_id}/commands/2176",
+    ).get().to_dict()
+    assert early_control.get("dialog_number") == 1
+    assert early_command["candidate"] == "Save dialog #1"
+    assert early_command["reply_to_message_id"] == prompt_card["message_id"]
+    assert early_command["draft_id"] == draft_id
+    assert complete_head(
+        client, client.collection(SESSIONS).document(context_id),
+        operation_id=early_save.operation_id, owner=early_save_lease.owner,
+        fence=early_save_lease.fence, now=NOW,
+    ) is True
+
+    if check_other_draft_ready_first:
+        # Confirm #2 with its own real receipt while #1 is still waiting for
+        # recovery, then stop before any Save worker can create a document.
+        other_card = repository.get_notification(other.notification_id)
+        assert isinstance(other_card, dict) and other_card.get("message_id")
+        other_save = repository.accept_command(
+            2288, chat_id=42, thread_id=11, user_id=7,
+            command=parse_command("Save dialog #2"),
+            reply_to_message_id=other_card["message_id"], now=NOW + timedelta(seconds=1),
+        )
+        other_save_lease = claim_head(
+            client, client.collection(SESSIONS).document(context_id),
+            owner="other-draft-save", now=NOW + timedelta(seconds=1),
+        )
+        assert other_save_lease is not None and other_save_lease.operation_id == other_save.operation_id
+
+        async def route_other_save(*, operation_id, **_kwargs):
+            assert operation_id == other_save.operation_id
+            return {"kind": "save", "dialog_number": 2}
+
+        other_save_result = _run(process_operation(
+            operation_id=other_save.operation_id,
+            context=TelegramContext(chat_id=42, thread_id=11),
+            text="Save dialog #2", repository=repository, router=route_other_save,
+            agent=lambda **_kwargs: "unused", notifications=SimpleNamespace(),
+            owner=other_save_lease.owner, fence=other_save_lease.fence,
+            now=NOW + timedelta(seconds=1),
+        ))
+        assert other_save_result["confirmed"] is True
+        other_operation = (client.collection(SESSIONS).document(context_id)
+                           .collection("operations").document(other_save.operation_id).get().to_dict())
+        other_control = other_operation.get("route_control") or {}
+        other_command = client.document(
+            f"{SESSIONS}/{context_id}/commands/2288",
+        ).get().to_dict()
+        assert other_control.get("dialog_number") == 2
+        assert other_command["candidate"] == "Save dialog #2"
+        assert other_command["reply_to_message_id"] == other_card["message_id"]
+        assert other_command["draft_id"] == other.draft_id
+        assert not [row for row in sdk_fakes.trace if row["operation"] == "files.create"]
+        assert complete_head(
+            client, client.collection(SESSIONS).document(context_id),
+            operation_id=other_save.operation_id, owner=other_save_lease.owner,
+            fence=other_save_lease.fence, now=NOW + timedelta(seconds=1),
+        ) is True
+        return
+
+    # A real manual voice reply with the original Telegram identity restores
+    # the missing carrier. Its bytes come from the shared synthetic OGG fixture.
+    manual_file_id = "manual-legacy-voice"
+    available_file_ids.add(manual_file_id)
+    recovered_transcript = queue_transcription(sdk_fakes.gemini, "english")
+    manual_message = _forward(
+        2289, 2289, kind="audio", file_id=manual_file_id,
+        date=int(NOW.timestamp()) + 60,
+    )["message"]
+    manual_message["chat"] = {"id": 42, "type": "private"}
+    manual_message["message_thread_id"] = 11
+    manual_message["from"] = {"id": 7}
+    manual_message["voice"]["file_unique_id"] = "legacy-voice-unique-id"
+    manual_message["reply_to_message"] = {
+        "message_id": prompt_card["message_id"],
+        "chat": {"id": 42, "type": "private"},
+        "message_thread_id": 11,
+    }
+    manual_sent_start = len(sent)
+    processed_outboxes = {
+        record.outbox_id for snapshot in client.collection(OUTBOX_COLLECTION).stream()
+        if (record := get_outbox_record(client, snapshot.id)) is not None
+        and record.context_id == context_id
+        and record.target_kind is OutboxTargetKind.TELEGRAM_DISPATCH
+    }
+    manual_response = _run(post_webhook({"update_id": 2289, "message": manual_message}))
+    assert manual_response.status_code == 200, manual_response.text
+
+    # Drain only newly published immediate work; long lease checks are scheduled
+    # for a future deadline and must not start as part of this recovery.
+    for _ in range(24):
+        pending = []
+        for snapshot in client.collection(OUTBOX_COLLECTION).stream():
+            record = get_outbox_record(client, snapshot.id)
+            if (record is None or record.context_id != context_id
+                    or record.target_kind is not OutboxTargetKind.TELEGRAM_DISPATCH
+                    or record.outbox_id in processed_outboxes
+                    or record.outbox_id.startswith("tgaudiocheck-")):
+                continue
+            processed_outboxes.add(record.outbox_id)
+            pending.append(record)
+        if not pending:
+            break
+        for record in pending:
+            result = _run(post_task(task_payload(record)))
+            assert result.status_code == 200, result.text
+    remaining_immediate = [
+        snapshot.id for snapshot in client.collection(OUTBOX_COLLECTION).stream()
+        if (record := get_outbox_record(client, snapshot.id)) is not None
+        and record.context_id == context_id
+        and record.target_kind is OutboxTargetKind.TELEGRAM_DISPATCH
+        and record.outbox_id not in processed_outboxes
+        and not record.outbox_id.startswith("tgaudiocheck-")
+    ]
+    assert not remaining_immediate, "bounded recovery drain left immediate canonical work"
+
+    recovered_source = source_ref.get().to_dict()
+    assert recovered_source["transcription_text"] == recovered_transcript
+    assert recovered_source.get("latest_input_file_id") == manual_file_id
+    manual_get_file_ids = [json.loads(payload).get("file_id") for method, payload in sent[manual_sent_start:]
+                           if method == "getFile"]
+    assert len(manual_get_file_ids) <= 1
+    assert set(manual_get_file_ids) <= {manual_file_id}
+    transcript_replies = [
+        json.loads(payload) for method, payload in sent[manual_sent_start:]
+        if method == "sendMessage"
+        and json.loads(payload).get("reply_parameters", {}).get("message_id") == 2289
+        and json.loads(payload).get("text") == recovered_transcript
+    ]
+    assert len(transcript_replies) == 1, "the recovered transcript must be delivered to its voice reply"
+    late_stale_callback = repository.accept_receipt_save_callback(
+        3200, chat_id=42, user_id=7, thread_id=11,
+        message_id=legacy_control["message_id"],
+        control_token=legacy_control["receipt_control_token"], now=NOW + timedelta(seconds=30),
+    )
+    assert late_stale_callback.accepted is False
+    early_replay = _run(post_task(task_payload(early_record)))
+    assert early_replay.status_code == 200, early_replay.text
+    assert not [row for row in sdk_fakes.trace if row["operation"] == "files.create"]
+
+    # Only a new explicit Save for #1 after the replacement transcript is
+    # confirmed may create the document, under the original immutable intent.
+    fresh_save = repository.accept_command(
+        2290, chat_id=42, thread_id=11, user_id=7,
+        command=parse_command("Save dialog #1"),
+        reply_to_message_id=prompt_card["message_id"], now=NOW + timedelta(seconds=32),
+    )
+    fresh_save_lease = claim_head(
+        client, client.collection(SESSIONS).document(context_id),
+        owner="fresh-legacy-save", now=NOW + timedelta(seconds=32),
+    )
+    assert fresh_save_lease is not None and fresh_save_lease.operation_id == fresh_save.operation_id
+
+    async def route_fresh_save(*, operation_id, **_kwargs):
+        assert operation_id == fresh_save.operation_id
+        return {"kind": "save", "dialog_number": 1}
+
+    fresh_result = _run(process_operation(
+        operation_id=fresh_save.operation_id,
+        context=TelegramContext(chat_id=42, thread_id=11),
+        text="Save dialog #1", repository=repository, router=route_fresh_save,
+        agent=lambda **_kwargs: "unused", notifications=SimpleNamespace(),
+        owner=fresh_save_lease.owner, fence=fresh_save_lease.fence,
+        now=NOW + timedelta(seconds=32),
+    ))
+    assert fresh_result["confirmed"] is True
+    fresh_operation = (client.collection(SESSIONS).document(context_id)
+                       .collection("operations").document(fresh_save.operation_id).get().to_dict())
+    fresh_control = fresh_operation.get("route_control") or {}
+    fresh_command = client.document(
+        f"{SESSIONS}/{context_id}/commands/2290",
+    ).get().to_dict()
+    assert fresh_control.get("dialog_number") == 1
+    assert fresh_command["candidate"] == "Save dialog #1"
+    assert fresh_command["reply_to_message_id"] == prompt_card["message_id"]
+    assert fresh_command["draft_id"] == draft_id
+    assert release_head(
+        client, client.collection(SESSIONS).document(context_id),
+        operation_id=fresh_save.operation_id, owner=fresh_save_lease.owner,
+        fence=fresh_save_lease.fence, now=NOW + timedelta(seconds=32),
+    ) is True
+
+    # Use the prior persisted request ledger under the original Save intent,
+    # and supply the same isolated SDK fakes used by T021's managed Save tests.
+    from core.integrations.firestore.folders import upsert_folder
+    from google.genai import types
+
+    for name, value in {
+        "ROOT_FOLDER_URL": "https://drive.google.com/drive/folders/pytest-synthetic-root",
+        "GOOGLE_REFRESH_TOKEN": "pytest-synthetic-refresh",
+        "GOOGLE_CLIENT_ID": "pytest-synthetic-client",
+        "GOOGLE_CLIENT_SECRET": "pytest-synthetic-secret",
+        "DIALOG_OPERATIONS_QUEUE": "pytest-dialog-operations-queue",
+        "VECTOR_SYNC_URL": "https://vector-sync.pytest.invalid",
+    }.items():
+        monkeypatch.setenv(name, value)
+    upsert_folder("pytest-synthetic-root", "Root", None, client)
+    upsert_folder("folder-client", "Client", "pytest-synthetic-root", client)
+    sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(parts=[types.Part(text=json.dumps({
+            "title": "Recovered legacy dialog", "folder_path": ["Client"],
+        }))]))],
+    ))
+    sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(parts=[]))],
+    ))
+    sdk_fakes.drive.queue("files.create", response={"id": "doc-recovered-legacy"})
+    empty_document = {"revisionId": "rev-empty", "body": {"content": [
+        {"paragraph": {"elements": [{"textRun": {"content": "\n"}}]}},
+    ]}}
+    for _ in range(12):
+        sdk_fakes.docs.queue("documents.get", response=empty_document)
+    sdk_fakes.docs.queue("documents.batchUpdate", response={"revisionId": "rev-filled"})
+    for modified in ("fill-time", "post-fill-time", *(f"readback-{i}" for i in range(10))):
+        sdk_fakes.drive.queue("files.get", response={
+            "id": "doc-recovered-legacy", "mimeType": "application/vnd.google-apps.document",
+            "parents": ["folder-client"], "modifiedTime": modified,
+        })
+    fresh_save_record = next(
+        record for snapshot in client.collection(OUTBOX_COLLECTION).stream()
+        if (record := get_outbox_record(client, snapshot.id)) is not None
+        and record.target_kind is OutboxTargetKind.TELEGRAM_DISPATCH
+        and record.operation_id == fresh_save.operation_id
+        and record.notification_id is None
+    )
+    create_result = _run(post_task(task_payload(fresh_save_record)))
+    assert create_result.status_code == 200, create_result.text
+    creates = [row for row in sdk_fakes.trace
+               if row.get("boundary") == "drive" and row.get("operation") == "files.create"]
+    assert len(creates) == 1
+    assert creates[0]["arguments"]["body"]["appProperties"]["tlbrain_save_id"] == old_intent
+    assert repository.get_draft(context_id, draft_id)["ordered_message_ids"] == frozen_ids
 
 def test_delayed_cleanup_resumes_old_authorization_while_newer_selection_survives(
     firestore_fake, monkeypatch,
