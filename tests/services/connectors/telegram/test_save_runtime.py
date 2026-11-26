@@ -299,6 +299,56 @@ def test_actual_save_repository_loads_canonical_numbered_retry_without_retry_dra
     }]
 
 
+def _make_save_repository_ordinary(repository_data):
+    repository_data[2].update({"route_control": {"status": "ok", "kind": "save"}})
+    context_ref = repository_data[1]
+    context_ref.collection("commands").document("900").update({"kind": "freeform"})
+    return repository_data
+
+
+def test_ordinary_preview_save_hydrates_integrity_checked_transcript(firestore_fake):
+    client = firestore_fake.client_class()
+    seeded = _make_save_repository_ordinary(_seed_save_repository_retry(client))
+    repository, _context_ref, _operation_ref, draft_ref, _path, _intent = seeded
+    text = "the exact displayed transcript"
+    draft_ref.update({"audio_preview_version": 1})
+    draft_ref.collection("messages").document("31").update({
+        "latest_input_file_id": "synthetic-audio-file",
+        "input_epoch": 2,
+        "audio_input_state": "transcribed",
+        "transcription_state": "completed",
+        "transcription_digest": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "transcription_byte_length": len(text.encode("utf-8")),
+        "transcription_text": text,
+        "transcription": "stale transient text",
+    })
+
+    loaded = asyncio.run(repository.load_sealed_draft("draft-a"), loop_factory=_selector_loop)
+
+    assert loaded is not None
+    assert loaded["_preview_save_enabled"] is True
+    assert loaded["messages"][0]["transcription_text"] == text
+    assert loaded["messages"][0]["transcription_state"] == "completed"
+    assert "transcription" not in loaded["messages"][0]
+
+
+def test_ordinary_preview_save_rejects_missing_committed_transcript(firestore_fake):
+    client = firestore_fake.client_class()
+    repository, _context_ref, _operation_ref, draft_ref, _path, _intent = (
+        _make_save_repository_ordinary(_seed_save_repository_retry(client))
+    )
+    draft_ref.update({"audio_preview_version": 1})
+    draft_ref.collection("messages").document("31").update({
+        "audio_file_id": "synthetic-audio-file",
+        "input_epoch": 2,
+        "audio_input_state": "awaiting_resend",
+        "transcription_state": "pending",
+    })
+
+    with pytest.raises(ValueError, match="committed audio preview transcript"):
+        asyncio.run(repository.load_sealed_draft("draft-a"), loop_factory=_selector_loop)
+
+
 @pytest.mark.parametrize("crossing", ["target", "intent", "manifest_digest", "manifest_path", "command", "lease"])
 def test_actual_save_repository_rejects_crossed_retry_binding(firestore_fake, crossing):
     """A retry cannot load a draft when any persisted binding or lease has crossed."""

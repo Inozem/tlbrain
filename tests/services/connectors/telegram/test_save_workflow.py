@@ -335,6 +335,32 @@ def test_audio_barrier_precedes_ordered_preprocessing_analysis_and_classificatio
     assert repository.draft["source_manifest"] == original_manifest
 
 
+def test_preview_save_uses_committed_transcript_without_entering_audio_stage():
+    from services.connectors.telegram.preprocessing import preprocess_messages
+
+    message = _message(12, "forwarded caption", audio=True)
+    message.update({
+        "transcription_state": "completed",
+        "transcription_text": "the exact preview transcript",
+    })
+    repository = _Repository(messages=[message, _message(13, "ordinary text")])
+    repository.draft["_preview_save_enabled"] = True
+    events = []
+    pipeline = _Pipeline(events, receipt=_receipt(repository))
+    pipeline.preprocess = preprocess_messages
+    workflow = _workflow(repository, events, pipeline)
+
+    _run(workflow.save(
+        draft_id="draft-original", intent_id="intent-1", operation_id="operation-1",
+    ))
+
+    assert "audio:start" not in events
+    assert [row["text"] for row in pipeline.contexts[0]["messages"]] == [
+        "forwarded caption\n\nthe exact preview transcript",
+        "ordinary text",
+    ]
+
+
 def test_frozen_manifest_order_flows_through_save_audio_and_preprocessing():
     from services.connectors.telegram.audio import TelegramAudioTranscriber
     from services.connectors.telegram.preprocessing import preprocess_messages

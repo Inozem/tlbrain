@@ -13,6 +13,7 @@ from core.integrations.firestore.input_parts import MAX_PART_BYTES
 from services.connectors.telegram.repository import SESSIONS
 from services.connectors.telegram.repository._common import _document_ref
 from services.connectors.telegram.source_order import order_messages
+from services.connectors.telegram.preprocessing import is_audio_source
 
 
 async def _offload(function: Any, /, *args: Any, **kwargs: Any) -> Any:
@@ -155,9 +156,33 @@ class FirestoreTelegramSaveRepository:
         messages = order_messages(messages, frozen_message_ids=ids)
         if [row.get("message_id") for row in messages] != ids:
             return None
+        # Ordinary v1 saves use the exact transcript already committed for preview.
+        # Numbered recovery keeps its separate eligibility/reconciliation path.
+        preview_save_enabled = (
+            type(draft.get("audio_preview_version")) is int
+            and draft.get("audio_preview_version") == 1
+            and not is_retry
+        )
+        if preview_save_enabled:
+            for row in messages:
+                if not is_audio_source(row):
+                    continue
+                message_id = row.get("message_id")
+                input_epoch = row.get("input_epoch")
+                transcript = self.repository.read_audio_source_transcript(
+                    self.context_id, draft_id, message_id, input_epoch,
+                )
+                if not isinstance(transcript, str) or not transcript.strip():
+                    # Never turn an invalid/missing committed preview into a download
+                    # or fresh transcription during Save.
+                    raise ValueError("committed audio preview transcript is unavailable")
+                row["transcription_text"] = transcript
+                row["transcription_state"] = "completed"
+                row.pop("transcription", None)
         return {
             **dict(draft), "draft_id": draft_id, "context_id": self.context_id,
             "status": "sealed", "messages": messages, "source_manifest": messages,
+            "_preview_save_enabled": preview_save_enabled,
         }
 
     async def load_sealed_draft(self, draft_id: str) -> dict[str, Any] | None:

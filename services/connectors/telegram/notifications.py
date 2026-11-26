@@ -8,6 +8,7 @@ import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -32,6 +33,15 @@ _SYNC_WAIT_SECONDS = 15.0
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 _LOGGER = logging.getLogger(__name__)
+
+
+def is_preview_v1_draft(draft: Any) -> bool:
+    """Return whether this exact draft opted into the v1 audio preview flow."""
+    return (
+        isinstance(draft, Mapping)
+        and type(draft.get("audio_preview_version")) is int
+        and draft.get("audio_preview_version") == 1
+    )
 
 
 async def _offload_repository_call(function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
@@ -62,6 +72,8 @@ class _VerifiedTelegramLifecycle:
     failures: int | None = None
     sanitized_message: str | None = None
     title: str | None = None
+    document_id: str | None = None
+    document_link_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +103,12 @@ def build_lifecycle_body(*, lifecycle: _VerifiedTelegramLifecycle) -> str:
             raise ValueError(f"{name} is invalid")
     prefix = f"Dialog #{lifecycle.dialog_number}"
     if lifecycle.completion_confirmed:
+        if lifecycle.document_link_required:
+            if (not isinstance(lifecycle.document_id, str)
+                    or not _SAFE_ID.fullmatch(lifecycle.document_id)):
+                raise ValueError("verified document ID is invalid")
+        elif lifecycle.document_id is not None and not _SAFE_ID.fullmatch(lifecycle.document_id):
+            raise ValueError("document ID is invalid")
         path = (
             " ".join(lifecycle.folder_path.split())
             if isinstance(lifecycle.folder_path, str) else ""
@@ -108,7 +126,11 @@ def build_lifecycle_body(*, lifecycle: _VerifiedTelegramLifecycle) -> str:
             body = f"{prefix}: Saved and indexed."
         title = _safe_verified_title(lifecycle.title)
         title_note = f" Title: {title}." if title else ""
-        return f"{body}{title_note}{note}"[:4096]
+        link_note = (
+            f" Document: https://docs.google.com/document/d/{lifecycle.document_id}/edit"
+            if lifecycle.document_link_required else ""
+        )
+        return f"{body}{title_note}{note}{link_note}"[:4096]
     if lifecycle.reason in {"in_progress", "index_pending"}:
         return f"{prefix}: Processing or indexing is still in progress."
     from services.connectors.telegram.errors import format_terminal_error

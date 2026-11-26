@@ -29,6 +29,16 @@ def _state_value(value: Any) -> Any:
     return getattr(value, "value", value)
 
 
+def is_audio_source(message: Any) -> bool:
+    """Identify audio using either its carrier or persisted transcription state."""
+    return bool(
+        _get(message, "audio_file_id") is not None
+        or _get(message, "latest_input_file_id") is not None
+        or _state_value(_get(message, "audio_input_state")) not in (None, "not_required")
+        or _state_value(_get(message, "transcription_state")) not in (None, "not_required")
+    )
+
+
 def _message_transcription(message: Any) -> str | None:
     """Choose one usable transcript, preferring pipeline output over saved text."""
     transcription = _nonempty_text(_get(message, "transcription"))

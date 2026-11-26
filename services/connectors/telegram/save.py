@@ -16,7 +16,7 @@ from core.operations.models import OperationError
 from core.operations.retries import ConfirmedStageFailure, ConfirmedStageSuccess, UnknownOutcome
 from core.dialogs.classification import FolderSelectionResult
 from services.connectors.telegram.context import build_save_analysis_context
-from services.connectors.telegram.preprocessing import preprocess_messages
+from services.connectors.telegram.preprocessing import is_audio_source, preprocess_messages
 from services.connectors.telegram.save_checkpoints import STAGE_PAYLOAD_REF_FIELD, stage_payload_ref
 from services.connectors.telegram.source_order import order_messages
 
@@ -188,6 +188,7 @@ class _SealedInput:
     dialog_date: str
     messages: tuple[Any, ...]
     frozen_message_ids: tuple[int, ...] | None
+    preview_save_enabled: bool = False
 
 
 class TelegramSaveError(RuntimeError):
@@ -301,12 +302,14 @@ class TelegramSaveWorkflow:
             dialog_date=_dialog_date(ordered),
             messages=tuple(ordered),
             frozen_message_ids=tuple(frozen_ids) if frozen_ids is not None else None,
+            preview_save_enabled=draft.get("_preview_save_enabled") is True,
         )
 
     async def _analyze_prepared(
         self,
         messages: Sequence[Any],
         *,
+        preview_save_enabled: bool,
         draft_id: str,
         context_id: str,
         dialog_date: str,
@@ -338,7 +341,10 @@ class TelegramSaveWorkflow:
                     word_count=row["word_count"],
                     source_message_ids=tuple(row["source_message_ids"]),
                 ) for row in rows]
-                audio_rows = [row for row in messages if _get(row, "audio_file_id")]
+                audio_rows = [
+                    row for row in messages
+                    if (is_audio_source(row) if preview_save_enabled else _get(row, "audio_file_id"))
+                ]
                 completed_audio_ids = [
                     _get(row, "message_id") for row in audio_rows
                     if isinstance(_get(row, "transcription"), str)
@@ -433,6 +439,7 @@ class TelegramSaveWorkflow:
         async def analyze_after_transcription(rows: Sequence[Any]) -> Any:
             return await self._analyze_prepared(
                 rows,
+                preview_save_enabled=sealed.preview_save_enabled,
                 draft_id=sealed.draft_id,
                 context_id=sealed.context_id,
                 dialog_date=sealed.dialog_date,
@@ -442,15 +449,21 @@ class TelegramSaveWorkflow:
                 frozen_message_ids=sealed.frozen_message_ids,
             )
 
-        audio_args = {"draft_id": sealed.draft_id, "analyze": analyze_after_transcription}
-        if retry_governor is not None and operation_lease is not None:
-            audio_args.update(retry_governor=retry_governor, operation_id=operation_id,
-                              operation_lease=operation_lease)
-        if (sealed.frozen_message_ids is not None
-                and _call_supports(self.audio_transcriber.process_messages,
-                                  "frozen_message_ids")):
-            audio_args["frozen_message_ids"] = sealed.frozen_message_ids
-        result = await _await(self.audio_transcriber.process_messages(sealed.messages, **audio_args))
+        if sealed.preview_save_enabled:
+            # The repository has already hydrated and verified every committed
+            # transcript. Skip the audio boundary so Save cannot download or
+            # recognize it again.
+            result = await analyze_after_transcription(sealed.messages)
+        else:
+            audio_args = {"draft_id": sealed.draft_id, "analyze": analyze_after_transcription}
+            if retry_governor is not None and operation_lease is not None:
+                audio_args.update(retry_governor=retry_governor, operation_id=operation_id,
+                                  operation_lease=operation_lease)
+            if (sealed.frozen_message_ids is not None
+                    and _call_supports(self.audio_transcriber.process_messages,
+                                      "frozen_message_ids")):
+                audio_args["frozen_message_ids"] = sealed.frozen_message_ids
+            result = await _await(self.audio_transcriber.process_messages(sealed.messages, **audio_args))
         self._stage("classification")
         topic_hint = None
         load_context = getattr(self.repository, "get_context", None)

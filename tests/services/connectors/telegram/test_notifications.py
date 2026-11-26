@@ -209,6 +209,16 @@ def test_lifecycle_body_accepts_only_server_result_and_omits_unrequested_link():
     assert "Saved and indexed" in no_path
     assert "Folder:" not in no_path
     assert "http" not in no_path
+    linked = build_lifecycle_body(lifecycle=_VerifiedTelegramLifecycle(
+        **{**common, "reason": "completed"}, completion_confirmed=True,
+        document_id="safe_doc-123", document_link_required=True,
+    ))
+    assert "https://docs.google.com/document/d/safe_doc-123/edit" in linked
+    with pytest.raises(ValueError, match="verified document ID"):
+        build_lifecycle_body(lifecycle=_VerifiedTelegramLifecycle(
+            **{**common, "reason": "completed"}, completion_confirmed=True,
+            document_id="https://untrusted.invalid/doc", document_link_required=True,
+        ))
     with pytest.raises(TypeError):
         build_lifecycle_body(lifecycle={**common, "current_generation_proof": {"current": True}})
 
@@ -1032,13 +1042,57 @@ def test_terminal_notification_reuses_only_matching_linked_final_ledger(firestor
     )
     operation_ref.set({"notification_id": "progress-pointer"})
     assert _linked_final_notification_id(client, record) is None
-
     repo.create_notification(
         "foreign-final", context_id=accepted.context_id, kind="final", body="Other save.",
         operation_id="other-save", now=NOW,
     )
     operation_ref.set({"notification_id": "foreign-final"})
     assert _linked_final_notification_id(client, record) is None
+
+
+@pytest.mark.parametrize(
+    ("preview_version", "completion_confirmed", "ordinary_save", "expects_link"),
+    [(1, True, True, True), (None, True, True, False),
+     (1, False, True, False), (1, True, False, False)],
+)
+def test_terminal_notification_links_only_verified_preview_save(
+    firestore_fake, monkeypatch, preview_version, completion_confirmed,
+    ordinary_save, expects_link,
+):
+    from services.connectors.telegram.app import terminal_notifications as terminal
+
+    client = firestore_fake.client_class()
+    accepted = _accepted(TelegramRepository(client), update=1903)
+    operation_id = "save-terminal-t020"
+    record = SimpleNamespace(context_id=accepted.context_id, operation_id=operation_id)
+    operation = SimpleNamespace(
+        state=SimpleNamespace(value="completed", is_terminal=True),
+        title="Verified title", doc_id="safe_doc-123", error=None,
+    )
+    draft = {"dialog_number": 8, "audio_preview_version": preview_version}
+    monkeypatch.setattr("core.integrations.firestore.client.get_client", lambda: client)
+    monkeypatch.setattr(
+        "core.integrations.firestore.operations.get_operation", lambda *_args: operation,
+    )
+    monkeypatch.setattr(
+        terminal, "_load_terminal_notification_draft",
+        lambda *_args: (draft, 8, ordinary_save),
+    )
+    monkeypatch.setattr(
+        terminal, "_verified_completion_details",
+        lambda *_args: (completion_confirmed, "Notes/Verified", None),
+    )
+
+    notification_id = terminal.update_terminal_notification(record)
+    notification = TelegramRepository(client).get_notification(notification_id)
+
+    assert notification is not None
+    assert ("https://docs.google.com/document/d/safe_doc-123/edit" in notification["body"]
+            ) is expects_link
+    if completion_confirmed:
+        assert "Folder: Notes/Verified" in notification["body"]
+    else:
+        assert "Saved and indexed" not in notification["body"]
 
 
 def test_unknown_send_attempt_budget_survives_replay_and_becomes_delivery_unknown(firestore_fake):

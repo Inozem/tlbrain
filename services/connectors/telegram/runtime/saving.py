@@ -627,8 +627,13 @@ class TelegramSaveRuntime(_TelegramSharedSaveRuntime, _TelegramCommittedSaveRunt
         if type(number) is not int or number < 1:
             return "The save completed, but its verified dialog number is unavailable."
         from services.connectors.telegram.notifications import (
-            _VerifiedTelegramLifecycle, build_lifecycle_body,
+            _VerifiedTelegramLifecycle, build_lifecycle_body, is_preview_v1_draft,
         )
+        route_control = _get(operation, "route_control")
+        numbered_retry = (
+            isinstance(route_control, Mapping) and route_control.get("kind") == "retry"
+        )
+        document_link_required = is_preview_v1_draft(draft) and not numbered_retry
         logger.info("Telegram save completed", extra={
             "event": "telegram_save_settlement", "operation_id": operation_id,
             "context_id": context_id, "doc_id": shared.doc_id,
@@ -640,6 +645,8 @@ class TelegramSaveRuntime(_TelegramSharedSaveRuntime, _TelegramCommittedSaveRunt
             stage="save", reason="completed", folder_path=folder_path,
             completion_confirmed=True, classification_outcome=outcome,
             title=shared.title,
+            document_id=shared.doc_id if document_link_required else None,
+            document_link_required=document_link_required,
         )) + _skipped_content_note(draft, self._queue_row(context_id, operation))
 
     def commit_completed_save(self, context_id: str, operation: Any, lease: Any) -> bool:

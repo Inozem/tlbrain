@@ -343,3 +343,30 @@ def test_persisted_completed_audio_transcription_is_accepted():
     prepared = _preprocess([source])
 
     assert _field(prepared[0], "text") == "caption\n\nsaved transcript"
+
+
+def test_audio_pipeline_transcription_keeps_legacy_precedence_over_saved_text():
+    source = _message(1, "caption")
+    source.update({
+        "audio_file_id": "audio-1",
+        "transcription_state": "completed",
+        "transcription_text": "shown and committed transcript",
+        "transcription": "different transient text",
+    })
+
+    prepared = _preprocess([source])
+
+    assert _field(prepared[0], "text") == "caption\n\ndifferent transient text"
+
+
+def test_legacy_latest_carrier_metadata_does_not_reclassify_caption_as_audio():
+    source = _message(1, "caption only")
+    source.update({
+        "latest_input_file_id": "legacy-carrier",
+        "transcription_state": "pending",
+    })
+
+    prepared = _preprocess([source])
+
+    assert len(prepared) == 1
+    assert _field(prepared[0], "text") == "caption only"
