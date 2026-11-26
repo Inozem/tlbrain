@@ -62,6 +62,8 @@ class _CommandSnapshot:
     cutoff_sequence: int
     predecessor_operation_id: str | None
     pending_save_candidate_operation_id: str | None
+    preview_ready: bool | None
+    preview_composition_sha256: str | None
 
 
 @dataclass(slots=True)
@@ -233,6 +235,7 @@ def _load_command_snapshot(
     client: Any,
     transaction: Any,
     *,
+    repository: Any,
     context_id: str,
     context: Mapping[str, Any],
 ) -> _CommandSnapshot:
@@ -256,6 +259,19 @@ def _load_command_snapshot(
         message_ids = tuple(order_message_ids(
             message_ids, order_version=TELEGRAM_RECEIVED_MESSAGE_ID_V1,
         ))
+    preview_ready = None
+    preview_composition_sha256 = None
+    if draft_data.get("audio_preview_version") == 1:
+        from services.connectors.telegram.repository._notifications.preview import (
+            _read_audio_preview_readiness_in_transaction,
+        )
+
+        preview = _read_audio_preview_readiness_in_transaction(
+            repository, transaction, context_id=context_id, draft_id=draft_id,
+            context=context, draft=draft_data,
+        )
+        preview_ready = bool(preview.get("ready"))
+        preview_composition_sha256 = preview.get("composition_sha256")
     cutoff_sequence = int(context.get("next_intake_sequence", 1)) - 1
     predecessor_id = context.get("queue_tail_operation_id")
     predecessor_operation_id = predecessor_id if isinstance(predecessor_id, str) and predecessor_id else None
@@ -276,6 +292,8 @@ def _load_command_snapshot(
         cutoff_sequence=cutoff_sequence,
         predecessor_operation_id=predecessor_operation_id,
         pending_save_candidate_operation_id=pending_save_candidate_operation_id,
+        preview_ready=preview_ready,
+        preview_composition_sha256=preview_composition_sha256,
     )
 
 
@@ -330,6 +348,10 @@ def _command_data(
         "draft_id": snapshot.draft_id,
         "cutoff_message_ids": list(snapshot.message_ids),
         "cutoff_intake_sequence": snapshot.cutoff_sequence,
+        **({
+            "observed_preview_ready": snapshot.preview_ready,
+            "observed_preview_composition_sha256": snapshot.preview_composition_sha256,
+        } if snapshot.preview_ready is not None else {}),
         "operation_id": operation_id,
         "created_at": now,
         **_command_link_metadata(snapshot),
@@ -340,6 +362,7 @@ def _load_command_acceptance_state(
     client: Any,
     transaction: Any,
     *,
+    repository: Any,
     identity: _CommandIdentity,
     update_id: int,
     chat_id: int,
@@ -360,6 +383,7 @@ def _load_command_acceptance_state(
     snapshot = _load_command_snapshot(
         client,
         transaction,
+        repository=repository,
         context_id=identity.context_id,
         context=context,
     )
@@ -2089,6 +2113,7 @@ class _TelegramCommandMixin:
         state = _load_command_acceptance_state(
             self.client,
             transaction,
+            repository=self,
             identity=identity,
             update_id=update_id,
             chat_id=chat_id,

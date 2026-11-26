@@ -3697,6 +3697,11 @@ class _CommandExecution(SearchAgentMixin):
             now=self.runtime.clock(), route_result={"kind": "save"},
         )
         if not confirmed:
+            if await self._save_was_early_for_audio_preview():
+                return await self.finish_reply(
+                    "Please wait for the audio preview to finish, then ask me to save again.",
+                    kind="error",
+                )
             return await self.finish_reply(
                 "I could not confirm the save request. Please try again.", kind="error",
             )
@@ -3711,6 +3716,27 @@ class _CommandExecution(SearchAgentMixin):
         if state != QueueOperationState.COMPLETED:
             return state
         return await self._complete_save_reply()
+
+    async def _save_was_early_for_audio_preview(self) -> bool:
+        """Read the immutable intake observation for a rejected preview Save."""
+        input_ref = _value(self.operation, "input_ref")
+        prefix = f"telegram_sessions/{self.context_id}/commands/"
+        if not isinstance(input_ref, str) or not input_ref.startswith(prefix):
+            return False
+        command_id = input_ref[len(prefix):]
+        if not command_id or "/" in command_id:
+            return False
+        snapshot = await _offload(
+            self.runtime.repository.client.collection("telegram_sessions")
+            .document(self.context_id).collection("commands").document(command_id).get
+        )
+        command = snapshot.to_dict() or {} if snapshot.exists else {}
+        return bool(
+            command.get("context_id") == self.context_id
+            and command.get("operation_id") == self.operation_id
+            and command.get("kind") in {"freeform", "save"}
+            and command.get("observed_preview_ready") is False
+        )
 
     async def _complete_save_reply(self) -> QueueOperationState:
         """Publish the verified save reply and pin its predecessor binding under this lease."""

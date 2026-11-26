@@ -39,6 +39,7 @@ class _SaveConfirmationState:
     operation: dict[str, Any]
     draft: dict[str, Any]
     manifest: dict[str, Any] | None
+    command: Mapping[str, Any]
     draft_id: str
     message_ids: list[int]
     manifest_path: str
@@ -213,6 +214,7 @@ def _load_seal_state(
         operation=operation,
         draft=draft,
         manifest=manifest,
+        command=command,
         draft_id=draft_id,
         message_ids=captured_ids,
         manifest_path=f"{SESSIONS}/{context_id}/drafts/{draft_id}/save_manifests/{operation_id}",
@@ -272,10 +274,120 @@ def _route_is_bound(state: _SaveConfirmationState, operation_id: str) -> bool:
     )
 
 
+def _receipt_save_binding_matches(
+    state: _SaveConfirmationState, operation_id: str,
+    *, action: Mapping[str, Any], control: Mapping[str, Any],
+    composition_sha256: str,
+) -> bool:
+    """Recheck the consumed callback and its saving card before first sealing."""
+    card = state.receipt_card
+    if card is None:
+        return False
+    token = action.get("control_token")
+    notification_id = action.get("notification_id")
+    revision = action.get("card_revision")
+    return bool(
+        isinstance(token, str) and token
+        and isinstance(notification_id, str) and notification_id
+        and type(revision) is int and revision > 0
+        and action.get("action") == "receipt_save"
+        and state.operation.get("typed_action") == action
+        and action.get("draft_id") == state.draft_id
+        and action.get("user_id") == state.command.get("user_id")
+        and action.get("user_id") == card.get("receipt_owner_user_id")
+        and action.get("user_id") == control.get("owner_user_id")
+        and control.get("state") == "consumed"
+        and control.get("action") == "save"
+        and control.get("token") == token
+        and control.get("context_id") == state.command.get("context_id")
+        and control.get("notification_id") == notification_id
+        and control.get("draft_id") == state.draft_id
+        and control.get("dialog_number") == action.get("dialog_number")
+        and control.get("dialog_number") == state.draft.get("dialog_number")
+        and control.get("composition_sha256") == composition_sha256
+        and control.get("issued_revision") == revision
+        and control.get("operation_id") == operation_id
+        and state.context.get("latest_receipt_notification_id") == notification_id
+        and card.get("notification_id") == notification_id
+        and card.get("receipt_card") is True
+        and card.get("context_id") == control.get("context_id")
+        and card.get("draft_id") == state.draft_id
+        and card.get("dialog_number") == action.get("dialog_number")
+        and card.get("message_id") == action.get("card_message_id")
+        and card.get("revision") == revision + 1
+        and card.get("save_operation_id") == operation_id
+        and card.get("operation_id") == operation_id
+        and card.get("receipt_control_token") is None
+        and card.get("chat_id") == state.context.get("chat_id")
+        and card.get("thread_id") == state.context.get("thread_id")
+    )
+
+
+def _versioned_preview_save_matches(
+    state: _SaveConfirmationState,
+    *,
+    repository: Any,
+    transaction: Any,
+    context_id: str,
+    operation_id: str,
+) -> bool:
+    """Validate current preview readiness and any native Save receipt at first seal."""
+    command = state.command
+    if (
+        state.draft.get("audio_preview_version") != 1
+        or command.get("observed_preview_ready") is not True
+        or not isinstance(command.get("observed_preview_composition_sha256"), str)
+        or state.context.get("active_draft_id") != state.draft_id
+        or state.context.get("draft_status") != TelegramDraftState.COLLECTING.value
+    ):
+        return False
+
+    from services.connectors.telegram.repository._notifications.preview import (
+        _read_audio_preview_readiness_in_transaction,
+    )
+
+    preview = _read_audio_preview_readiness_in_transaction(
+        repository, transaction, context_id=context_id, draft_id=state.draft_id,
+        context=state.context, draft=state.draft,
+    )
+    observed_composition = command.get("observed_preview_composition_sha256")
+    if (
+        not preview.get("ready")
+        or preview.get("composition_sha256") != observed_composition
+    ):
+        return False
+
+    action = command.get("action_metadata")
+    typed_action = state.operation.get("typed_action")
+    if command.get("kind") == "save":
+        if (
+            not isinstance(action, Mapping)
+            or not isinstance(typed_action, Mapping)
+            or dict(action) != dict(typed_action)
+            or action.get("action") != "receipt_save"
+        ):
+            return False
+        token = action.get("control_token")
+        if not isinstance(token, str) or not token:
+            return False
+        control_ref = state.context_ref.collection("receipt_controls").document(token)
+        control_snapshot = control_ref.get(transaction=transaction)
+        control = control_snapshot.to_dict() or {} if control_snapshot.exists else {}
+        return _receipt_save_binding_matches(
+            state, operation_id, action=action, control=control,
+            composition_sha256=observed_composition,
+        )
+    if command.get("kind") == "freeform":
+        return action is None and typed_action is None
+    return False
+
+
 def _persist_confirmation(
     transaction: Any,
     *,
     state: _SaveConfirmationState,
+    repository: Any,
+    context_id: str,
     operation_id: str,
     now: datetime,
 ) -> bool:
@@ -303,6 +415,18 @@ def _persist_confirmation(
         or state.draft.get("manifest_digest") is not None
         or state.draft.get("active_save_operation_id") is not None
         or state.draft.get("immutable_save_intent_id") is not None
+    ):
+        return False
+
+    observed_preview = (
+        "observed_preview_ready" in state.command
+        or "observed_preview_composition_sha256" in state.command
+    )
+    if (state.draft.get("audio_preview_version") == 1 or observed_preview) and not (
+        _versioned_preview_save_matches(
+            state, repository=repository, transaction=transaction,
+            context_id=context_id, operation_id=operation_id,
+        )
     ):
         return False
 
@@ -409,7 +533,8 @@ class _TelegramSaveCommandMixin:
             if state is None:
                 return False
             return _persist_confirmation(
-                transaction, state=state, operation_id=operation_id, now=now,
+                transaction, state=state, repository=self, context_id=context_id,
+                operation_id=operation_id, now=now,
             )
 
         return _txn(self.client.transaction(max_attempts=5))
