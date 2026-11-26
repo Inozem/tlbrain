@@ -515,6 +515,11 @@ def _prepare_receipt_group(
             if previous_data is not None and not _receipt_control_is_active(previous_data):
                 previous_ref, previous_data = None, None
 
+    same_card_control_token = None
+    if (accepted and draft.data.get("audio_preview_version") == 1
+            and isinstance(notification.get("receipt_control_token"), str)):
+        same_card_control_token = notification.get("receipt_control_token")
+
     deadline = now + timedelta(seconds=RECEIPT_TEXT_QUIET_SECONDS)
     accepted_ids = list(existing_group.get("accepted_message_ids", []))
     source_message_ids = list(existing_group.get("source_message_ids", []))
@@ -647,6 +652,34 @@ def _prepare_receipt_group(
         schedule_at=deadline, now=now, context_id=context_id,
         notification_id=notification_id,
     )
+    superseded_control_refs: list[Any] = []
+    if accepted and draft.data.get("audio_preview_version") == 1:
+        candidates: dict[str, str] = {}
+        if isinstance(same_card_control_token, str):
+            candidates[same_card_control_token] = notification_id
+        if previous_data is not None:
+            previous_token = previous_data.get("receipt_control_token")
+            previous_card_id = previous_data.get("notification_id")
+            if isinstance(previous_token, str) and isinstance(previous_card_id, str):
+                candidates[previous_token] = previous_card_id
+        loaded_controls = []
+        for token, card_id in candidates.items():
+            control_ref = _document_ref(
+                client, f"{SESSIONS}/{context_id}/receipt_controls/{token}",
+            )
+            control_snapshot = control_ref.get(transaction=transaction)
+            control = control_snapshot.to_dict() or {} if control_snapshot.exists else {}
+            loaded_controls.append((control_ref, control, token, card_id))
+        for control_ref, control, token, card_id in loaded_controls:
+            if (control.get("state") == "active" and control.get("token") == token
+                    and control.get("context_id") == context_id
+                    and control.get("draft_id") == draft.draft_id
+                    and control.get("notification_id") == card_id
+                    and control.get("action") in {"save", "preview_retry"}
+                    and isinstance(control.get("composition_sha256"), str)):
+                superseded_control_refs.append(control_ref)
+        for control_ref in superseded_control_refs:
+            transaction.update(control_ref, {"state": "superseded", "superseded_at": now})
     if selection.transport_alias_ref is not None:
         alias_row = dict(selection.transport_alias_data or {})
         previous_ids = alias_row.get("group_ids", alias_row.get("group_id", []))

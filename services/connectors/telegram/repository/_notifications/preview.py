@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
+import json
 from typing import Any, Mapping
 
 from google.cloud import firestore
@@ -28,6 +29,244 @@ from services.connectors.telegram.repository._common import (
 
 
 _PREVIEW_FALLBACK_PREFIX_LIMIT = FALLBACK_PREFIX_ALLOWANCE - 2
+
+
+def _preview_retry_eligible(row: Mapping[str, Any], *, old_round: Mapping[str, Any] | None = None) -> bool:
+    """Mirror T016's bounded-round gate for deciding whether a card can offer retry."""
+    attempts = _integer(row.get("send_attempts_started", 0), "send_attempts_started")
+    evidence = row.get("preview_attempt_evidence")
+    outcome = row.get("preview_initial_round_terminal_outcome")
+    if outcome is None and isinstance(evidence, list) and evidence:
+        latest = evidence[-1]
+        outcome = latest.get("outcome") if isinstance(latest, Mapping) else None
+    if outcome is None:
+        outcome = row.get("last_outcome")
+    initial_closed = (
+        attempts >= NOTIFICATION_MAX_SENDS
+        or (row.get("state") in {"failed", "delivery_unknown"} and outcome == "rejected")
+    )
+    if (row.get("preview_part") is not True or row.get("message_id") is not None
+            or row.get("in_flight_attempt_id") is not None or not initial_closed
+            or row.get("state") not in {"failed", "delivery_unknown", "retry", "pending"}):
+        return False
+    if old_round is None:
+        return True
+    round_attempts = _integer(old_round.get("attempts_started", 0), "preview attempts")
+    return bool(
+        old_round.get("in_flight_attempt_id") is None
+        and (round_attempts >= NOTIFICATION_MAX_SENDS
+             or (row.get("state") in {"failed", "delivery_unknown"}
+                 and old_round.get("last_outcome") == "rejected"))
+    )
+
+
+def _read_preview_source(
+    repository: Any, transaction: Any, *, context_id: str, draft_id: str, source_id: int,
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None, bool | None]:
+    """Read one source and verify the canonical manifest against committed text."""
+    source_ref = _document_ref(
+        repository.client,
+        f"{SESSIONS}/{context_id}/drafts/{draft_id}/messages/{source_id}",
+    )
+    snapshot = source_ref.get(transaction=transaction)
+    if not snapshot.exists:
+        return None, None, None
+    source = snapshot.to_dict() or {}
+    state = source.get("transcription_state")
+    is_audio = bool(
+        source.get("audio_file_id") is not None
+        or source.get("latest_input_file_id") is not None
+        or source.get("audio_input_state") not in (None, "not_required")
+        or state not in (None, "not_required")
+    )
+    if not is_audio:
+        return source, None, False
+    if state != "completed" or source.get("audio_input_state") == "awaiting_resend":
+        return source, None, True
+    epoch = source.get("input_epoch")
+    if type(epoch) is not int or epoch < 1:
+        return source, None, True
+    from services.connectors.telegram.repository._audio_preview import _accepted_audio_carrier
+    carrier_id = _accepted_audio_carrier(source)
+    if carrier_id is None:
+        return source, None, True
+    stored_manifest = source.get("transcription_response_manifest")
+    if not isinstance(stored_manifest, Mapping):
+        return source, None, True
+    try:
+        from services.connectors.telegram.audio_preview import prepare_transcript_manifest
+        from services.connectors.telegram.repository._audio_preview import _read_source_transcript
+
+        transcript = _read_source_transcript(
+            repository.client, transaction, source, context_id=context_id,
+            draft_id=draft_id, source_id=source_id, input_epoch=epoch,
+            require_committed=True,
+        )
+        canonical = prepare_transcript_manifest(
+            transcript, context_id=context_id, draft_id=draft_id,
+            source_id=source_id, input_epoch=epoch, accepted_audio_message_id=carrier_id,
+            original_time_label=stored_manifest.get("original_time_label"),
+        ).to_dict()
+    except (LookupError, TypeError, UnicodeError, ValueError):
+        return source, None, True
+    if dict(stored_manifest) != canonical:
+        return source, None, True
+    return source, canonical, True
+
+
+def _read_preview_part(
+    repository: Any, transaction: Any, *, context_id: str, draft_id: str,
+    context: Mapping[str, Any], source: Mapping[str, Any], manifest: Mapping[str, Any],
+    part: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], bool]:
+    """Verify the delivered ledger row against the exact committed part proof."""
+    notification_id = part.get("notification_id")
+    source_id, epoch = source.get("message_id"), source.get("input_epoch")
+    carrier_id = manifest.get("accepted_audio_message_id")
+    number, expected_digest = part.get("part_number"), part.get("body_sha256")
+    if (not isinstance(notification_id, str) or type(source_id) is not int
+            or type(epoch) is not int or type(number) is not int
+            or not isinstance(expected_digest, str) or type(carrier_id) is not int):
+        return {}, False
+    snapshot = repository.client.collection(NOTIFICATIONS).document(notification_id).get(
+        transaction=transaction,
+    )
+    row = snapshot.to_dict() or {} if snapshot.exists else {}
+    body = row.get("body")
+    body_digest = hashlib.sha256(body.encode("utf-8")).hexdigest() if isinstance(body, str) else None
+    thread_id = context.get("thread_id")
+    if thread_id == 0:
+        thread_id = None
+    exact = bool(
+        snapshot.exists and row.get("notification_id") == notification_id
+        and row.get("preview_part") is True and row.get("context_id") == context_id
+        and row.get("draft_id") == draft_id and row.get("source_id") == source_id
+        and row.get("input_epoch") == epoch and row.get("part_number") == number
+        and body_digest == expected_digest and row.get("body_sha256") == expected_digest
+        and row.get("preview_reply_to_message_id") == carrier_id
+        and row.get("chat_id") == context.get("chat_id") and row.get("thread_id") == thread_id
+    )
+    delivered = bool(
+        exact and row.get("state") == "delivered"
+        and type(row.get("message_id")) is int and row.get("message_id") > 0
+    )
+    return (row, delivered) if exact else ({}, False)
+
+
+def _preview_groups_are_settled(
+    repository: Any, transaction: Any, *, context_id: str, draft_id: str,
+    context: Mapping[str, Any], just_closed_group_id: str | None,
+    just_closed_group: Mapping[str, Any] | None,
+) -> bool:
+    """Check indexed draft groups by transactional point reads and closure override."""
+    if context.get("pending_receipt_groups", 0) != 0:
+        return False
+    groups = repository.client.collection(SESSIONS).document(context_id).collection(
+        "receipt_groups",
+    ).where("draft_id", "==", draft_id).stream()
+    group_ids = {snapshot.id for snapshot in groups}
+    for key in ("latest_receipt_group_id", "open_text_receipt_group_id"):
+        value = context.get(key)
+        if isinstance(value, str):
+            group_ids.add(value)
+    media = context.get("open_media_receipt_groups")
+    if isinstance(media, Mapping):
+        group_ids.update(value for value in media.values() if isinstance(value, str))
+    for group_id in group_ids:
+        ref = _document_ref(repository.client, f"{SESSIONS}/{context_id}/receipt_groups/{group_id}")
+        snapshot = ref.get(transaction=transaction)
+        group = snapshot.to_dict() or {} if snapshot.exists else {}
+        if group_id == just_closed_group_id and just_closed_group is not None:
+            group = dict(just_closed_group)
+        if not snapshot.exists:
+            return False
+        if group.get("draft_id") not in (None, draft_id):
+            continue
+        if group.get("state") != "closed":
+            return False
+    return True
+
+
+def _read_audio_preview_readiness_in_transaction(
+    repository: Any, transaction: Any, *, context_id: str, draft_id: str,
+    context: Mapping[str, Any], draft: Mapping[str, Any],
+    just_closed_group_id: str | None = None,
+    just_closed_group: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify current ordered audio text, canonical parts, deliveries and groups."""
+    if draft.get("audio_preview_version") != 1:
+        return {"enabled": False, "ready": True, "retry_notification_ids": (),
+                "composition_sha256": None}
+    raw_ids = draft.get("ordered_message_ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return {"enabled": True, "ready": False, "retry_notification_ids": (),
+                "composition_sha256": None}
+    from services.connectors.telegram.source_order import order_message_ids
+
+    ordered_ids = order_message_ids(raw_ids, order_version=draft.get("order_version"))
+    sources, expected_parts, retry_ids = [], [], []
+    all_ready = True
+    for source_id in ordered_ids:
+        source, manifest, source_status = _read_preview_source(
+            repository, transaction, context_id=context_id, draft_id=draft_id,
+            source_id=source_id,
+        )
+        if source is None:
+            all_ready = False
+            sources.append([source_id, "missing"])
+            continue
+        if source_status is False:
+            sources.append([source_id, "text"])
+            continue
+        if manifest is None or source_status is not True:
+            all_ready = False
+            sources.append([source_id, source.get("input_epoch"), "uncommitted"])
+            continue
+        part_rows, source_ready = [], True
+        for part in manifest["parts"]:
+            row, delivered = _read_preview_part(
+                repository, transaction, context_id=context_id, draft_id=draft_id,
+                context=context, source=source, manifest=manifest, part=part,
+            )
+            notification_id = part["notification_id"]
+            expected_parts.append((notification_id, source_id, source.get("input_epoch"),
+                                   part["part_number"], part["body_sha256"]))
+            part_rows.append([notification_id, part["part_number"], part["body_sha256"], delivered])
+            if not delivered:
+                source_ready = False
+                if row and _preview_retry_eligible(row):
+                    active_action = row.get("preview_authorized_retry_action_id")
+                    old_round = None
+                    if isinstance(active_action, str):
+                        old_ref = repository.client.collection(NOTIFICATIONS).document(
+                            notification_id,
+                        ).collection("preview_delivery_rounds").document(
+                            _preview_retry_action_doc_id(active_action),
+                        )
+                        old_snapshot = old_ref.get(transaction=transaction)
+                        old_round = old_snapshot.to_dict() or {} if old_snapshot.exists else {}
+                    if active_action is None or _preview_retry_eligible(row, old_round=old_round):
+                        retry_ids.append(notification_id)
+        all_ready = all_ready and source_ready
+        sources.append([source_id, source.get("input_epoch"), source.get("transcription_digest"), part_rows])
+    groups_ready = _preview_groups_are_settled(
+        repository, transaction, context_id=context_id, draft_id=draft_id,
+        context=context, just_closed_group_id=just_closed_group_id,
+        just_closed_group=just_closed_group,
+    )
+    composition = {
+        "context_id": context_id, "draft_id": draft_id,
+        "ordered_message_ids": ordered_ids, "sources": sources,
+        "expected_parts": expected_parts,
+    }
+    fingerprint = hashlib.sha256(json.dumps(
+        composition, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")).hexdigest()
+    return {
+        "enabled": True, "ready": bool(all_ready and groups_ready),
+        "retry_notification_ids": tuple(dict.fromkeys(retry_ids)) if groups_ready else (),
+        "composition_sha256": fingerprint,
+    }
 
 
 
@@ -277,6 +516,7 @@ class _NotificationPreviewMixin:
     def reserve_audio_preview_retry_action_in_transaction(
         self, transaction: Any, *, action_id: str, context_id: str, draft_id: str,
         notification_ids: list[str] | tuple[str, ...], now: datetime,
+        control_binding: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Bind an accepted server action to its exact eligible stable part IDs.
 
@@ -300,6 +540,8 @@ class _NotificationPreviewMixin:
             "action_id": action_id, "context_id": context_id, "draft_id": draft_id,
             "notification_ids": list(notification_ids), "state": "reserved",
         }
+        if control_binding is not None:
+            expected["control_binding"] = dict(control_binding)
         if action_snap.exists:
             existing = action_snap.to_dict() or {}
             if any(existing.get(key) != value for key, value in expected.items()):
@@ -375,6 +617,7 @@ class _NotificationPreviewMixin:
     def reserve_audio_preview_retry_action(
         self, *, action_id: str, context_id: str, draft_id: str,
         notification_ids: list[str] | tuple[str, ...], now: datetime,
+        control_binding: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Standalone wrapper for tests and non-card internal callers."""
         @firestore.transactional
@@ -382,5 +625,6 @@ class _NotificationPreviewMixin:
             return self.reserve_audio_preview_retry_action_in_transaction(
                 transaction, action_id=action_id, context_id=context_id,
                 draft_id=draft_id, notification_ids=notification_ids, now=now,
+                control_binding=control_binding,
             )
         return _txn(self.client.transaction(max_attempts=5))

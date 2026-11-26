@@ -180,6 +180,52 @@ def _receipt_save_control_matches(
         and draft.get("state") == TelegramDraftState.COLLECTING.value
         and draft.get("dialog_number") == row.get("dialog_number")
         and bool(draft.get("ordered_message_ids"))
+        and (draft.get("audio_preview_version") != 1
+             or (control.get("action", "save") == "save"
+                 and isinstance(control.get("composition_sha256"), str)
+                 and control.get("draft_id") == draft.get("draft_id")
+                 and control.get("dialog_number") == draft.get("dialog_number")))
+    )
+
+
+def _receipt_preview_retry_control_matches(
+    *, context_exists: bool, context: Mapping[str, Any], control: Mapping[str, Any],
+    row: Mapping[str, Any], draft: Mapping[str, Any], context_id: str,
+    control_token: str, notification_id: Any, user_id: int, message_id: int,
+    composition_sha256: str,
+) -> bool:
+    """Check the complete current-card binding for one manual preview retry."""
+    return bool(
+        context_exists and control.get("state") == "active"
+        and control.get("action") == "preview_retry"
+        and control.get("token") == control_token
+        and control.get("context_id") == context_id
+        and control.get("owner_user_id") == user_id
+        and control.get("notification_id") == notification_id
+        and control.get("draft_id") == draft.get("draft_id")
+        and control.get("dialog_number") == draft.get("dialog_number")
+        and control.get("composition_sha256") == composition_sha256
+        and row.get("receipt_card") is True
+        and row.get("receipt_control_token") == control_token
+        and row.get("receipt_control_owner_user_id") == user_id
+        and row.get("revision") == control.get("issued_revision")
+        and row.get("message_id") == message_id
+        and row.get("chat_id") == context.get("chat_id")
+        and row.get("thread_id") == context.get("thread_id")
+        and row.get("context_id") == context_id
+        and row.get("receipt_owner_user_id") == user_id
+        and row.get("draft_id") == draft.get("draft_id")
+        and context.get("latest_receipt_notification_id") == notification_id
+        and context.get("active_draft_id") == draft.get("draft_id")
+        and context.get("draft_status") == TelegramDraftState.COLLECTING.value
+        and not context.get("reserved_operation_id")
+        and not context.get("active_operation_id")
+        and not context.get("pending_save_operation_id")
+        and context.get("pending_receipt_groups", 0) == 0
+        and draft.get("audio_preview_version") == 1
+        and draft.get("state") == TelegramDraftState.COLLECTING.value
+        and draft.get("dialog_number") == row.get("dialog_number")
+        and bool(draft.get("ordered_message_ids"))
     )
 
 
@@ -1752,6 +1798,142 @@ class _TelegramCommandMixin:
 
         return _txn(self.client.transaction(max_attempts=5))
 
+
+    def accept_receipt_preview_retry_callback(
+        self,
+        update_id: int,
+        *,
+        chat_id: int,
+        user_id: int,
+        thread_id: int | None,
+        message_id: int,
+        control_token: str,
+        now: datetime,
+    ) -> TelegramIntakeResult:
+        """Accept one current Retry preview control and reserve its exact parts."""
+        update_id = _integer(update_id, "update_id")
+        if type(chat_id) is not int or chat_id == 0:
+            raise ValueError("chat_id must be a nonzero Telegram chat ID")
+        user_id = _integer(user_id, "user_id", minimum=1)
+        message_id = _integer(message_id, "message_id", minimum=1)
+        thread_id = (None if thread_id == 0 else
+                     _integer(thread_id, "thread_id", minimum=1)
+                     if thread_id is not None else None)
+        control_token = _identifier(control_token, "control_token")
+        now = _aware(now, "now")
+        context_id = build_context_id(chat_id, thread_id)
+        receipt_ref = _document_ref(self.client, f"{SESSIONS}/{context_id}/updates/{update_id}")
+        control_ref = _document_ref(
+            self.client, f"{SESSIONS}/{context_id}/receipt_controls/{control_token}",
+        )
+        control_initial = control_ref.get()
+        control_data = control_initial.to_dict() or {} if control_initial.exists else {}
+        notification_id = control_data.get("notification_id")
+        notification_ref = (self.client.collection(NOTIFICATIONS).document(notification_id)
+                            if isinstance(notification_id, str) else None)
+        context_ref = self.client.collection(SESSIONS).document(context_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> TelegramIntakeResult:
+            replay_snapshot = receipt_ref.get(transaction=transaction)
+            if replay_snapshot.exists:
+                return _receipt_result(replay_snapshot.to_dict() or {}, context_id)
+            control_now = control_ref.get(transaction=transaction)
+            control = control_now.to_dict() or {} if control_now.exists else {}
+            context_snapshot = context_ref.get(transaction=transaction)
+            context = context_snapshot.to_dict() or {} if context_snapshot.exists else {}
+            card_snapshot = (notification_ref.get(transaction=transaction)
+                             if notification_ref is not None else None)
+            row = (card_snapshot.to_dict() or {}
+                   if card_snapshot is not None and card_snapshot.exists else {})
+            draft_id = row.get("draft_id")
+            draft_ref = (_document_ref(self.client, f"{SESSIONS}/{context_id}/drafts/{draft_id}")
+                         if isinstance(draft_id, str) else None)
+            draft_snapshot = draft_ref.get(transaction=transaction) if draft_ref is not None else None
+            draft = (draft_snapshot.to_dict() or {}
+                     if draft_snapshot is not None and draft_snapshot.exists else {})
+            preview = None
+            if draft.get("audio_preview_version") == 1:
+                from services.connectors.telegram.repository._notifications.preview import (
+                    _read_audio_preview_readiness_in_transaction,
+                )
+                preview = _read_audio_preview_readiness_in_transaction(
+                    self, transaction, context_id=context_id, draft_id=draft_id,
+                    context=context, draft=draft,
+                )
+            eligible = bool(
+                preview is not None and not preview.get("ready")
+                and preview.get("retry_notification_ids")
+                and control_data.get("notification_id") == notification_id
+                and _receipt_preview_retry_control_matches(
+                    context_exists=context_snapshot.exists, context=context,
+                    control=control, row=row, draft=draft, context_id=context_id,
+                    control_token=control_token, notification_id=notification_id,
+                    user_id=user_id, message_id=message_id,
+                    composition_sha256=preview.get("composition_sha256"),
+                )
+                and control.get("eligible_notification_ids")
+                == list(preview.get("retry_notification_ids", ()))
+                and chat_id == context.get("chat_id")
+                and thread_id == (None if context.get("thread_id") == 0
+                                  else context.get("thread_id"))
+            )
+            if not eligible:
+                transaction.set(receipt_ref, {
+                    "update_id": update_id, "context_id": context_id,
+                    "accepted": False, "outcome": "preview_retry_rejected",
+                    "notification_id": notification_id, "message_id": message_id,
+                    "created_at": now,
+                })
+                return TelegramIntakeResult(False, context_id)
+
+            action_id = control_token
+            reservation = self.reserve_audio_preview_retry_action_in_transaction(
+                transaction, action_id=action_id, context_id=context_id,
+                draft_id=draft_id,
+                notification_ids=list(preview["retry_notification_ids"]), now=now,
+                control_binding={
+                    "control_token": control_token,
+                    "actor_id": user_id,
+                    "card_notification_id": notification_id,
+                    "card_message_id": message_id,
+                    "card_revision": row.get("revision"),
+                    "composition_sha256": preview.get("composition_sha256"),
+                },
+            )
+            revision = _integer(row.get("revision", 1), "revision", minimum=1) + 1
+            row.update({
+                "body": f"Dialog #{row.get('dialog_number')}: Retrying audio preview...",
+                "reply_markup": {"inline_keyboard": []},
+                "receipt_control_token": None,
+                "receipt_control_owner_user_id": None,
+                "revision": revision, "desired_status_revision": revision,
+                "state": row.get("state") if row.get("in_flight_attempt_id") else "pending",
+                "delivered_at": None, "updated_at": now,
+            })
+            transaction.set(notification_ref, row)
+            transaction.update(control_ref, {
+                "state": "consumed", "action_id": action_id,
+                "accepted_update_id": update_id, "consumed_at": now,
+            })
+            transaction.set(receipt_ref, {
+                "update_id": update_id, "context_id": context_id,
+                "accepted": True, "outcome": "preview_retry_accepted",
+                "notification_id": notification_id, "draft_id": draft_id,
+                "dialog_number": row.get("dialog_number"),
+                "message_id": message_id, "operation_id": action_id,
+                "action_id": action_id,
+                "notification_ids": reservation["notification_ids"],
+                "created_at": now,
+            })
+            return TelegramIntakeResult(
+                True, context_id, draft_id=draft_id,
+                dialog_number=row.get("dialog_number"), message_id=message_id,
+                notification_id=notification_id, operation_id=action_id,
+            )
+
+        return _txn(self.client.transaction(max_attempts=5))
+
     def get_route_control(self, context_id: str, operation_id: str) -> dict[str, Any] | None:
         """Read the allowlisted pinned route for safe operation replay."""
         context_id = _identifier(context_id, "context_id")
@@ -2126,12 +2308,28 @@ class _TelegramCommandMixin:
             draft = (draft_snapshot.to_dict() or {}
                      if draft_snapshot is not None and draft_snapshot.exists else {})
 
+            preview_readiness = None
+            if draft.get("audio_preview_version") == 1:
+                from services.connectors.telegram.repository._notifications.preview import (
+                    _read_audio_preview_readiness_in_transaction,
+                )
+                preview_readiness = _read_audio_preview_readiness_in_transaction(
+                    self, transaction, context_id=context_id, draft_id=draft_id,
+                    context=context, draft=draft,
+                )
+
             eligible = _receipt_save_control_matches(
                 context_exists=context_snapshot.exists, context=context,
                 control=control, row=row, draft=draft, context_id=context_id,
                 control_token=control_token, notification_id=notification_id,
                 user_id=user_id, message_id=message_id,
             )
+            if draft.get("audio_preview_version") == 1:
+                eligible = bool(
+                    eligible and preview_readiness and preview_readiness.get("ready")
+                    and control.get("composition_sha256")
+                    == preview_readiness.get("composition_sha256")
+                )
             if not eligible:
                 transaction.set(receipt_ref, {
                     "update_id": update_id, "context_id": context_id,

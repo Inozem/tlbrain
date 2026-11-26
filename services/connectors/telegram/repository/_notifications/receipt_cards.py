@@ -18,6 +18,9 @@ from services.connectors.telegram.repository._common import (
     _integer,
     _aware,
 )
+from services.connectors.telegram.repository._notifications.preview import (
+    _read_audio_preview_readiness_in_transaction,
+)
 
 
 @dataclass(slots=True)
@@ -46,7 +49,10 @@ def _stage_receipt_card_revision(
     transaction: Any, *, ref: Any, row: dict[str, Any], body: str,
     markup: dict[str, Any], token: str | None, owner_user_id: Any,
     total_count: int, latest_id: str, control_ref: Any, context_id: str,
-    now: datetime,
+    now: datetime, action: str = "save", composition_sha256: str | None = None,
+    notification_ids: Any = (),
+    versioned: bool = False, old_control_ref: Any | None = None,
+    old_control_data: dict[str, Any] | None = None,
 ) -> bool:
     """Stage one bounded card revision and its server-side Save control binding."""
     changed = (row.get("body") != body or row.get("reply_markup") != markup
@@ -65,16 +71,27 @@ def _stage_receipt_card_revision(
     })
     if body.startswith("Dialog #"):
         row["receipt_numbered_revision"] = revision
+    old_token = old_control_ref.id if old_control_ref is not None else None
+    if (versioned and old_token and old_token != token and row.get("draft_id")
+            and old_control_data and old_control_data.get("state") == "active"):
+        transaction.update(old_control_ref, {"state": "superseded", "superseded_at": now})
     transaction.set(ref, row)
     if token and ref.id == latest_id and row.get("draft_id") and owner_user_id:
-        transaction.set(control_ref, {
+        control = {
             "token": token, "context_id": context_id,
             "notification_id": ref.id, "draft_id": row["draft_id"],
             "dialog_number": row.get("dialog_number"),
             "owner_user_id": owner_user_id,
             "issued_revision": revision, "issued_at": now,
             "state": "active",
-        })
+        }
+        if versioned:
+            control.update({
+                "action": action,
+                "composition_sha256": composition_sha256,
+                "eligible_notification_ids": list(notification_ids),
+            })
+        transaction.set(control_ref, control)
     return True
 
 
@@ -109,6 +126,10 @@ class _ReceiptRefreshState:
     latest_draft_id: Any
     latest_draft: dict[str, Any]
     control_ref: Any
+    control: dict[str, Any]
+    candidate_control_ref: Any
+    candidate_control: dict[str, Any]
+    preview_readiness: dict[str, Any] | None = None
 
 
 def _refresh_receipt_card_transaction(
@@ -123,6 +144,7 @@ def _refresh_receipt_card_transaction(
         return None
     if not _close_expired_receipt_group(state, now):
         return (state.initial_ref.id,)
+    _load_latest_preview_readiness(repository, transaction, state)
     if _receipt_is_save_owned(state.initial):
         return _refresh_save_owned_receipt_card(
             transaction, state, callback_token, now,
@@ -266,7 +288,14 @@ def _read_receipt_refresh_state(
     control_ref = _document_ref(
         repository.client, f"{SESSIONS}/{context_id}/receipt_controls/{control_token}",
     )
-    control_ref.get(transaction=transaction)
+    control_snapshot = control_ref.get(transaction=transaction)
+    candidate_control_ref = _document_ref(
+        repository.client, f"{SESSIONS}/{context_id}/receipt_controls/{callback_token}",
+    )
+    candidate_control_snapshot = control_snapshot
+    if (latest_draft.get("audio_preview_version") == 1
+            and candidate_control_ref.id != control_ref.id):
+        candidate_control_snapshot = candidate_control_ref.get(transaction=transaction)
     return _ReceiptRefreshState(
         initial_ref=initial_ref,
         initial=initial,
@@ -282,7 +311,29 @@ def _read_receipt_refresh_state(
         latest_draft_id=latest_draft_id,
         latest_draft=latest_draft,
         control_ref=control_ref,
+        control=control_snapshot.to_dict() or {} if control_snapshot.exists else {},
+        candidate_control_ref=candidate_control_ref,
+        candidate_control=(candidate_control_snapshot.to_dict() or {}
+                           if candidate_control_snapshot.exists else {}),
     )
+
+
+def _load_latest_preview_readiness(
+    repository: Any, transaction: Any, state: _ReceiptRefreshState,
+) -> None:
+    """Read all preview parts before any card/group writes are staged."""
+    if (state.latest.get("receipt_card") is True
+            and state.latest.get("draft_id") == state.latest_draft_id
+            and state.latest_draft.get("audio_preview_version") == 1):
+        state.preview_readiness = _read_audio_preview_readiness_in_transaction(
+            repository, transaction, context_id=state.context_id,
+            draft_id=state.latest_draft_id, context=state.context,
+            draft=state.latest_draft,
+            just_closed_group_id=(state.group_id if state.group.get("state") == "closed"
+                                  and state.group.get("draft_id") == state.latest_draft_id else None),
+            just_closed_group=(state.group if state.group.get("state") == "closed"
+                               and state.group.get("draft_id") == state.latest_draft_id else None),
+        )
 
 
 def _close_expired_receipt_group(state: _ReceiptRefreshState, now: datetime) -> bool:
@@ -327,23 +378,108 @@ def _stage_latest_receipt_status(
     callback_token: str, now: datetime, *, total_count: int,
 ) -> None:
     latest, draft, context = state.latest, state.latest_draft, state.context
-    ready = context.get("pending_receipt_groups", 0) == 0
     skipped = _integer(latest.get("receipt_skipped_count", 0), "receipt_skipped_count")
-    body = _receipt_status_body(
-        draft.get("dialog_number"), total_count, ready=ready, skipped_count=skipped,
-    )
-    token = ((latest.get("receipt_control_token") or callback_token) if ready else None)
-    markup = (
-        {"inline_keyboard": [[{"text": "Save", "callback_data": f"s:{token}"}]]}
-        if ready else {"inline_keyboard": []}
+    presentation = _receipt_card_presentation(
+        state, callback_token=callback_token, accepted_count=total_count,
+        skipped_count=skipped, current_draft=True,
     )
     _stage_receipt_card_revision(
-        transaction, ref=state.latest_ref, row=latest, body=body,
-        markup=markup, token=token if isinstance(token, str) else None,
+        transaction, ref=state.latest_ref, row=latest, body=presentation["body"],
+        markup=presentation["markup"], token=(
+            presentation["token"] if isinstance(presentation["token"], str) else None
+        ),
         owner_user_id=latest.get("receipt_owner_user_id"), total_count=total_count,
-        latest_id=state.latest_ref.id, control_ref=state.control_ref,
+        latest_id=state.latest_ref.id, control_ref=presentation["control_ref"],
         context_id=state.context_id, now=now,
+        action=presentation["action"],
+        composition_sha256=presentation["composition_sha256"],
+        notification_ids=presentation["notification_ids"],
+        versioned=presentation["versioned"],
+        old_control_ref=presentation["old_control_ref"],
+        old_control_data=presentation["old_control_data"],
     )
+
+
+def _receipt_card_presentation(
+    state: _ReceiptRefreshState, *, callback_token: str,
+    accepted_count: int, skipped_count: int, current_draft: bool,
+) -> dict[str, Any]:
+    """Share legacy and version-1 status/control selection across refresh branches."""
+    latest, draft, context = state.latest, state.latest_draft, state.context
+    preview = state.preview_readiness or {"enabled": False, "ready": True}
+    versioned = draft.get("audio_preview_version") == 1 and preview.get("enabled") is True
+    ready = bool(current_draft and context.get("pending_receipt_groups", 0) == 0)
+    if versioned:
+        ready = ready and bool(preview.get("ready"))
+    retry_ids = tuple(preview.get("retry_notification_ids", ())) if versioned else ()
+    retry = bool(versioned and current_draft
+                 and context.get("pending_receipt_groups", 0) == 0
+                 and not ready and retry_ids)
+    if not current_draft:
+        body = latest.get("body", "This forwarded item was skipped.")
+        if skipped_count:
+            body = ("This forwarded group has no supported messages. "
+                    f"Skipped {skipped_count} unsupported item(s).")
+        return {
+            "body": body, "markup": {"inline_keyboard": []}, "token": None,
+            "action": "save", "composition_sha256": None, "notification_ids": (),
+            "control_ref": state.control_ref,
+            "versioned": False, "old_control_ref": None, "old_control_data": None,
+        }
+    if versioned and retry:
+        body = (f"Dialog #{draft.get('dialog_number')}: Audio preview delivery is incomplete. "
+                f"{accepted_count} messages received. Press Retry preview to resend "
+                "unconfirmed parts.")
+    elif versioned and not ready:
+        body = (f"Dialog #{draft.get('dialog_number')}: Preparing audio preview. "
+                f"{accepted_count} messages received.")
+    else:
+        body = _receipt_status_body(
+            draft.get("dialog_number"), accepted_count, ready=ready,
+            skipped_count=skipped_count,
+        )
+    if versioned and not ready and skipped_count:
+        body += f"\n\nSkipped {skipped_count} unsupported item(s)."
+    action = "preview_retry" if retry else "save"
+    composition_sha256 = preview.get("composition_sha256") if versioned else None
+    old_token = latest.get("receipt_control_token")
+    token = None
+    control_ref = state.control_ref
+    old_control_ref = state.control_ref if isinstance(old_token, str) else None
+    old_control_data = state.control if old_control_ref is not None else None
+    if not versioned:
+        token = (old_token or callback_token) if ready else None
+    elif ready or retry:
+        expected_ids = list(retry_ids)
+        active_matches = bool(
+            isinstance(old_token, str) and state.control.get("state") == "active"
+            and state.control.get("token") == old_token
+            and state.control.get("context_id") == state.context_id
+            and state.control.get("draft_id") == draft.get("draft_id")
+            and state.control.get("notification_id") == state.latest_ref.id
+            and state.control.get("owner_user_id") == latest.get("receipt_owner_user_id")
+            and state.control.get("dialog_number") == draft.get("dialog_number")
+            and state.control.get("action") == action
+            and state.control.get("composition_sha256") == composition_sha256
+            and state.control.get("eligible_notification_ids", []) == expected_ids
+            and state.control.get("issued_revision") == latest.get("revision")
+        )
+        if active_matches:
+            token = old_token
+        elif not state.candidate_control:
+            token = callback_token
+            control_ref = state.candidate_control_ref
+    markup = ({"inline_keyboard": [[{
+        "text": "Retry preview" if retry else "Save",
+        "callback_data": f"rp:{token}" if retry else f"s:{token}",
+    }]]} if token else {"inline_keyboard": []})
+    return {
+        "body": body, "markup": markup, "token": token, "action": action,
+        "composition_sha256": composition_sha256,
+        "notification_ids": retry_ids, "control_ref": control_ref,
+        "versioned": versioned,
+        "old_control_ref": old_control_ref, "old_control_data": old_control_data,
+    }
 
 
 def _stage_superseded_group_card(
@@ -383,29 +519,25 @@ def _stage_current_receipt_card(
         and latest.get("receipt_terminal") is not True
         and accepted_count > 0
     )
-    ready = current_draft and context.get("pending_receipt_groups", 0) == 0
-    if current_draft:
-        body = _receipt_status_body(
-            draft.get("dialog_number"), accepted_count, ready=ready, skipped_count=skipped,
-        )
-        token = (latest.get("receipt_control_token") or callback_token) if ready else None
-        markup = (
-            {"inline_keyboard": [[{"text": "Save", "callback_data": f"s:{token}"}]]}
-            if ready else {"inline_keyboard": []}
-        )
-        owner_user_id = latest.get("receipt_owner_user_id")
-    else:
-        body = latest.get("body", "This forwarded item was skipped.")
-        if skipped:
-            body = ("This forwarded group has no supported messages. "
-                    f"Skipped {skipped} unsupported item(s).")
-        markup, token, owner_user_id = {"inline_keyboard": []}, None, None
+    presentation = _receipt_card_presentation(
+        state, callback_token=callback_token, accepted_count=accepted_count,
+        skipped_count=skipped, current_draft=current_draft,
+    )
 
     _stage_receipt_card_revision(
-        transaction, ref=state.latest_ref, row=latest, body=body,
-        markup=markup, token=token, owner_user_id=owner_user_id,
+        transaction, ref=state.latest_ref, row=latest, body=presentation["body"],
+        markup=presentation["markup"], token=(
+            presentation["token"] if isinstance(presentation["token"], str) else None
+        ),
+        owner_user_id=(latest.get("receipt_owner_user_id") if current_draft else None),
         total_count=accepted_count, latest_id=state.latest_ref.id,
-        control_ref=state.control_ref, context_id=state.context_id, now=now,
+        control_ref=presentation["control_ref"], context_id=state.context_id, now=now,
+        action=presentation["action"],
+        composition_sha256=presentation["composition_sha256"],
+        notification_ids=presentation["notification_ids"],
+        versioned=presentation["versioned"],
+        old_control_ref=presentation["old_control_ref"],
+        old_control_data=presentation["old_control_data"],
     )
 
 
