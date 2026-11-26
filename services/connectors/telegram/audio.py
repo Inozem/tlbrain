@@ -198,6 +198,10 @@ class TelegramAudioTranscriber:
         gemini_client_factory: Callable[..., Any] = make_client,
         context_id: str | None = None,
         assert_current: Callable[[], Any] | None = None,
+        cached_download: Any = None,
+        on_download: Callable[[Any], Any] | None = None,
+        defer_cleanup: bool = False,
+        on_cleanup_resource: Callable[[str, Any], Any] | None = None,
         max_audio_bytes: int = _DEFAULT_MAX_AUDIO_BYTES,
         inline_request_limit_bytes: int = _DEFAULT_INLINE_REQUEST_LIMIT_BYTES,
     ) -> None:
@@ -208,6 +212,10 @@ class TelegramAudioTranscriber:
         self.gemini_client_factory = gemini_client_factory
         self.context_id = context_id
         self.assert_current = assert_current
+        self.cached_download = cached_download
+        self.on_download = on_download
+        self.defer_cleanup = defer_cleanup
+        self.on_cleanup_resource = on_cleanup_resource
         self.max_audio_bytes = max_audio_bytes
         self.inline_request_limit_bytes = inline_request_limit_bytes
 
@@ -433,7 +441,11 @@ class TelegramAudioTranscriber:
         remote_name = None
         temporary_file = None
         try:
-            download = await self._download_audio(file_id)
+            download = self.cached_download
+            if download is None:
+                download = await self._download_audio(file_id)
+                if self.on_download is not None:
+                    await _await_if_needed(self.on_download(download))
             await self._assert_current()
             data = _get(download, "data")
             mime_type = _get(download, "response_mime_type") or _get(download, "mime_type")
@@ -529,18 +541,30 @@ class TelegramAudioTranscriber:
             await self._assert_current()
             return await transcribe_part(client, part)
         finally:
-            if temporary_file is not None:
-                temporary_file.close()
-            if client is not None and remote_name:
+            if self.defer_cleanup:
+                if temporary_file is not None:
+                    await self._record_cleanup_resource("local", temporary_file)
+                if client is not None and remote_name:
+                    await self._record_cleanup_resource("gemini", (client, remote_name))
+                if download is not None:
+                    await self._record_cleanup_resource("telegram", download)
+            else:
+                if temporary_file is not None:
+                    temporary_file.close()
+            if not self.defer_cleanup and client is not None and remote_name:
                 try:
                     await client.aio.files.delete(name=remote_name)
                 except Exception:
                     logger.warning("Gemini temporary audio cleanup failed")
-            if download is not None:
+            if not self.defer_cleanup and download is not None:
                 try:
                     await self.telegram_client.cleanup_download(download)
                 except Exception:
                     logger.warning("Telegram temporary audio cleanup failed")
+
+    async def _record_cleanup_resource(self, kind: str, resource: Any) -> None:
+        if self.on_cleanup_resource is not None:
+            await _await_if_needed(self.on_cleanup_resource(kind, resource))
 
     async def _download_audio(self, file_id: str) -> Any:
         """Fence and download through compatible Telegram client signatures."""

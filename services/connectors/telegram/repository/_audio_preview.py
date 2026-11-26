@@ -1104,6 +1104,45 @@ class _TelegramAudioPreviewMixin:
             owner=lease.owner, fence=lease.fence, now=now,
         )
 
+    def current_audio_source_lease(
+        self, context_id: str, draft_id: str, source_id: int, input_epoch: int, *,
+        now: datetime,
+    ) -> TelegramAudioSourceLease | None:
+        """Read an active exact-source lease for redelivery of its named check.
+
+        Callers may publish the check outbox ID, but must not use this lease to
+        begin input or provider work from another worker process.
+        """
+        context_id = _identifier(context_id, "context_id")
+        draft_id = _identifier(draft_id, "draft_id")
+        source_id = _integer(source_id, "source_id", minimum=1)
+        input_epoch = _integer(input_epoch, "input_epoch", minimum=1)
+        now = _aware(now, "now")
+        _, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+        source = source_ref.get().to_dict() or {}
+        processing = _processing(source)
+        if (source.get("message_id") != source_id
+                or source.get("input_epoch") != input_epoch
+                or processing.get("context_id") != context_id
+                or processing.get("draft_id") != draft_id
+                or processing.get("source_id") != source_id
+                or processing.get("input_epoch") != input_epoch):
+            return None
+        slot_id = processing.get("slot_id")
+        if not isinstance(slot_id, str) or not slot_id:
+            return None
+        slot = _slot_ref(self.client, slot_id).get().to_dict() or {}
+        if not _matches_holder(
+            source, slot, context_id=context_id, draft_id=draft_id,
+            source_id=source_id, epoch=input_epoch, owner=processing.get("owner"),
+            fence=processing.get("fence"), now=now,
+        ):
+            return None
+        try:
+            return _lease_from(context_id, draft_id, source_id, processing)
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def mark_audio_input_started(
         self, lease: TelegramAudioSourceLease, *, now: datetime,
     ) -> bool:

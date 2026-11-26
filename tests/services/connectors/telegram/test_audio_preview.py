@@ -681,3 +681,386 @@ def _assert_transcript(repository, context_id: str, draft_id: str, message_id: i
                if row["message_id"] == message_id)
     assert row.get("transcription_state") == "completed"
     return row["transcription_text"]
+
+
+def _seed_preview_ack(system: _PreviewSystem, context_id: str, draft_id: str,
+                      source_ids: list[int], *, group_state: str = "closed") -> str:
+    """Seed the durable first-card proof and immutable receipt membership."""
+    notification_id = f"ack-{draft_id}"
+    draft_ref = (system.db.collection("telegram_sessions").document(context_id)
+                 .collection("drafts").document(draft_id))
+    draft_ref.update({
+        "first_ack_confirmed_at": system.clock(),
+        "first_ack_notification_id": notification_id,
+        "first_ack_confirmed_revision": 1,
+    })
+    system.db.collection("notification_outbox").document(notification_id).set({
+        "notification_id": notification_id, "context_id": context_id,
+        "draft_id": draft_id, "kind": "draft_ack", "receipt_card": True,
+        "first_ack_confirmed": True, "first_ack_confirmed_revision": 1,
+        "state": "delivered", "message_id": 9001,
+    })
+    system.db.collection("telegram_sessions").document(context_id).collection(
+        "receipt_groups"
+    ).document(f"group-{draft_id}").set({
+        "group_id": f"group-{draft_id}", "context_id": context_id,
+        "draft_id": draft_id, "state": group_state,
+        "source_message_ids": list(source_ids),
+    })
+    return notification_id
+
+
+@pytest.mark.offline
+def test_preview_runtime_reuses_named_check_after_enqueue_failure_without_input(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A failed named-check enqueue is replayable and never starts audio input."""
+    from core.integrations.firestore.outbox import (
+        OutboxTargetKind, create_outbox_record,
+    )
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+    from services.connectors.telegram.client import TelegramClient
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    context_id, draft_id, source_id, epoch = "42_default", "draft-1", 701, 1
+    context = system.db.collection("telegram_sessions").document(context_id)
+    context.set({"chat_id": 77, "thread_id": 5})
+    context.collection("drafts").document(draft_id).set({
+        "draft_id": draft_id, "audio_preview_version": 1, "state": "collecting",
+        "ordered_message_ids": [source_id], "dialog_number": 1,
+    })
+    context.collection("drafts").document(draft_id).collection("messages").document(
+        str(source_id)
+    ).set({
+        "message_id": source_id, "input_epoch": epoch, "transcription_state": "pending",
+        "audio_input_state": "pending", "audio_file_id": "audio-701",
+        "audio_mime_type": "audio/ogg", "audio_file_extension": ".ogg",
+        "latest_input_message_id": source_id, "audio_processing": {"fence": 0},
+    })
+    source_work_id = "tg-preview-source-701"
+    operation_id = audio_source_operation_id(context_id, draft_id, source_id, epoch)
+    record = create_outbox_record(
+        system.db, source_work_id, target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+        generation=1, schedule_at=system.clock(), now=system.clock(),
+        context_id=context_id, operation_id=operation_id,
+    )
+    task = system._task_payload(record)
+    task.update({
+        "target_kind": OutboxTargetKind.TELEGRAM_DISPATCH.value,
+        "operation_id": operation_id, "draft_id": draft_id,
+        "source_id": source_id, "input_epoch": epoch,
+    })
+
+    class FailedPublisher:
+        def __init__(self):
+            self.ids = []
+
+        def publish(self, outbox_id):
+            self.ids.append(outbox_id)
+            raise RuntimeError("injected enqueue failure")
+
+    publisher = FailedPublisher()
+    worker = TelegramAudioPreviewRuntime(
+        repository=system.repository, telegram_client=TelegramClient(BOT_TOKEN),
+        gemini_client_factory=lambda **_kwargs: None, clock=system.clock,
+        outbox_publisher=publisher, owner="worker-701",
+    )
+    waiting = asyncio.run(worker.handle_task(task))
+    assert waiting.status == "awaiting_first_ack" and waiting.retryable
+    assert waiting.source_work_id == record.outbox_id
+    assert publisher.ids == [] and not system.audio_requests
+    _seed_preview_ack(system, context_id, draft_id, [source_id])
+    first = asyncio.run(worker.handle_task(task))
+    second = asyncio.run(worker.handle_task(task))
+    assert first.retryable and second.retryable
+    assert first.source_work_id == second.source_work_id == record.outbox_id
+    assert first.status == second.status == "retry_lease_check"
+    active_lease = system.repository.current_audio_source_lease(
+        context_id, draft_id, source_id, epoch, now=system.clock(),
+    )
+    assert active_lease is not None
+    assert publisher.ids == [active_lease.lease_check_outbox_id] * 2
+    source = system.repository.list_messages(context_id, draft_id)[0]
+    assert source.get("input_started_at") is None
+    assert not system.audio_requests
+
+    class ConfirmingPublisher:
+        def __init__(self):
+            self.ids = []
+
+        def publish(self, outbox_id):
+            from core.integrations.firestore.outbox import record_outbox_delivery_result
+            self.ids.append(outbox_id)
+            record_outbox_delivery_result(
+                system.db, outbox_id, delivered=True, now=system.clock(),
+            )
+
+    repair_publisher = ConfirmingPublisher()
+    replacement_worker = TelegramAudioPreviewRuntime(
+        repository=system.repository, telegram_client=TelegramClient(BOT_TOKEN),
+        gemini_client_factory=lambda **_kwargs: None, clock=system.clock,
+        outbox_publisher=repair_publisher, owner="replacement-worker-701",
+    )
+    repaired = asyncio.run(replacement_worker.handle_task(task))
+    assert repaired.status == "lease_check_repaired" and repaired.retryable
+    assert repaired.source_work_id == record.outbox_id
+    assert repair_publisher.ids == [active_lease.lease_check_outbox_id]
+    source = system.repository.list_messages(context_id, draft_id)[0]
+    assert source.get("input_started_at") is None
+    assert not system.audio_requests
+
+
+@pytest.mark.offline
+def test_preview_runtime_commits_before_download_cleanup_and_sends_source_reply(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """The callable preview worker commits transcript before releasing audio."""
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+    from services.connectors.telegram.client import TelegramClient
+    from core.integrations.firestore.outbox import OutboxTargetKind, create_outbox_record
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+    from tests.fixtures import sdk_fakes as sdk_module
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    context_id, draft_id, source_id, epoch = "42_default", "draft-2", 702, 1
+    context = system.db.collection("telegram_sessions").document(context_id)
+    context.set({"chat_id": 77, "thread_id": 5})
+    context.collection("drafts").document(draft_id).set({
+        "draft_id": draft_id, "audio_preview_version": 1, "state": "collecting",
+        "ordered_message_ids": [source_id], "dialog_number": 2,
+    })
+    context.collection("drafts").document(draft_id).collection("messages").document(
+        str(source_id)
+    ).set({
+        "message_id": source_id, "input_epoch": epoch, "transcription_state": "pending",
+        "audio_input_state": "pending", "audio_file_id": "audio-702",
+        "audio_mime_type": "audio/ogg", "audio_file_extension": ".ogg",
+        "latest_input_message_id": source_id,
+        "audio_processing": {"stage": "pending", "fence": 0},
+    })
+    _seed_preview_ack(system, context_id, draft_id, [source_id])
+    source_work_id = "tg-preview-source-702"
+    operation_id = audio_source_operation_id(context_id, draft_id, source_id, epoch)
+    record = create_outbox_record(
+        system.db, source_work_id, target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+        generation=1, schedule_at=system.clock(), now=system.clock(),
+        context_id=context_id, operation_id=operation_id,
+    )
+    task = system._task_payload(record)
+    task.update({
+        "target_kind": OutboxTargetKind.TELEGRAM_DISPATCH.value,
+        "operation_id": operation_id, "draft_id": draft_id,
+        "source_id": source_id, "input_epoch": epoch,
+    })
+    _queue_transcript(sdk_fakes, "committed preview text")
+    original_generate = sdk_module._AsyncGeminiModels.generate_content
+    provider_calls = 0
+
+    async def fail_once_then_transcribe(self, **kwargs):
+        nonlocal provider_calls
+        provider_calls += 1
+        if provider_calls == 1:
+            raise httpx.ConnectError("synthetic transient", request=httpx.Request("POST", "https://gemini.test"))
+        return await original_generate(self, **kwargs)
+
+    monkeypatch.setattr(sdk_module._AsyncGeminiModels, "generate_content", fail_once_then_transcribe)
+    telegram = TelegramClient(BOT_TOKEN)
+    cleanup_states = []
+    original_cleanup = telegram.cleanup_download
+    cleanup_attempts = 0
+
+    async def check_cleanup(download):
+        nonlocal cleanup_attempts
+        cleanup_attempts += 1
+        cleanup_states.append(system.repository.read_audio_source_transcript(
+            context_id, draft_id, source_id, epoch,
+        ))
+        await original_cleanup(download)
+        raise RuntimeError("injected cleanup failure")
+
+    telegram.cleanup_download = check_cleanup
+    worker = TelegramAudioPreviewRuntime(
+        repository=system.repository, telegram_client=telegram,
+        gemini_client_factory=__import__("core.integrations.gemini.client", fromlist=["make_client"]).make_client,
+        clock=system.clock,
+    )
+    result = asyncio.run(worker.handle_task(task))
+    assert result.status == "completed" and not result.retryable
+    assert _assert_transcript(system.repository, context_id, draft_id, source_id) == "committed preview text"
+    assert cleanup_attempts == 3
+    assert cleanup_states == ["committed preview text"] * 3
+    assert provider_calls == 2
+    assert [method for method, _file_id in system.audio_requests] == ["getFile", "download"]
+    replies = system.replies_to(source_id)
+    assert [row["text"] for row in replies] == ["committed preview text"]
+    assert all(row["reply_parameters"]["message_id"] == source_id for row in replies)
+    audio_requests = list(system.audio_requests)
+    replay = asyncio.run(worker.handle_task(task))
+    assert replay.status == "completed" and not replay.retryable
+    assert system.audio_requests == audio_requests
+    assert cleanup_attempts == 3
+    assert system.replies_to(source_id) == replies
+
+
+@pytest.mark.offline
+def test_preview_runtime_waits_for_mixed_source_order_and_uses_full_draft_positions(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A later voice waits for earlier group audio; text keeps position slots."""
+    from core.integrations.firestore.outbox import OutboxTargetKind, create_outbox_record
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+    from services.connectors.telegram.client import TelegramClient
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+    from services.connectors.telegram.source_order import TELEGRAM_RECEIVED_MESSAGE_ID_V1
+    from core.integrations.gemini.client import make_client
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    context_id, draft_id = "42_default", "draft-mixed"
+    context = system.db.collection("telegram_sessions").document(context_id)
+    context.set({"chat_id": 77, "thread_id": 5})
+    ids = [201, 202, 203, 204]
+    context.collection("drafts").document(draft_id).set({
+        "draft_id": draft_id, "audio_preview_version": 1, "state": "collecting",
+        "ordered_message_ids": ids, "order_version": TELEGRAM_RECEIVED_MESSAGE_ID_V1,
+        "dialog_number": 3,
+    })
+    messages = context.collection("drafts").document(draft_id).collection("messages")
+    for message_id in ids:
+        is_audio = message_id in {202, 204}
+        row = {
+            "message_id": message_id, "input_epoch": 1,
+            "original_order_key": message_id,
+            "transcription_state": "pending" if is_audio else "not_required",
+        }
+        if is_audio:
+            row.update({
+                "audio_input_state": "pending", "audio_file_id": f"audio-{message_id}",
+                "audio_mime_type": "audio/ogg", "audio_file_extension": ".ogg",
+                "latest_input_message_id": message_id,
+                "audio_processing": {"stage": "pending", "fence": 0},
+            })
+        else:
+            row["text"] = f"text-{message_id}"
+        messages.document(str(message_id)).set(row)
+    _seed_preview_ack(system, context_id, draft_id, ids)
+
+    def task_for(message_id):
+        operation_id = audio_source_operation_id(context_id, draft_id, message_id, 1)
+        record = create_outbox_record(
+            system.db, f"source-{message_id}",
+            target_kind=OutboxTargetKind.TELEGRAM_DISPATCH, generation=1,
+            schedule_at=system.clock(), now=system.clock(),
+            context_id=context_id, operation_id=operation_id,
+        )
+        task = system._task_payload(record)
+        task.update({
+            "target_kind": OutboxTargetKind.TELEGRAM_DISPATCH.value,
+            "operation_id": operation_id, "draft_id": draft_id,
+            "source_id": message_id, "input_epoch": 1,
+        })
+        return task
+
+    task_b, task_d = task_for(202), task_for(204)
+    _queue_transcript(sdk_fakes, "D transcript")
+    _queue_transcript(sdk_fakes, "B transcript")
+    worker = TelegramAudioPreviewRuntime(
+        repository=system.repository, telegram_client=TelegramClient(BOT_TOKEN),
+        gemini_client_factory=make_client, clock=system.clock,
+    )
+    late = asyncio.run(worker.handle_task(task_d))
+    assert late.status == "waiting_for_preview_order" and late.retryable
+    assert system.replies_to(204) == []
+    completed = asyncio.run(worker.handle_task(task_b))
+    assert completed.status == "completed" and not completed.retryable
+    assert [payload["reply_parameters"]["message_id"] for method, payload in system.sent
+            if method == "sendMessage" and payload.get("reply_parameters")] == [202, 204]
+    notifications = system.db.collection("notification_outbox").stream()
+    rows = [snapshot.to_dict() or {} for snapshot in notifications]
+    previews = [row for row in rows if row.get("kind") == "audio_preview"]
+    assert {row["source_id"]: row["preview_position"] for row in previews} == {202: 2, 204: 4}
+
+
+@pytest.mark.offline
+def test_preview_runtime_continues_parts_after_confirmed_third_send(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A confirmed third attempt does not hide later parts of the transcript."""
+    from core.integrations.firestore.outbox import OutboxTargetKind, create_outbox_record
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime, split_transcript
+    from services.connectors.telegram.client import TelegramClient
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+    from core.integrations.gemini.client import make_client
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    context_id, draft_id, source_id = "42_default", "draft-third-send", 711
+    context = system.db.collection("telegram_sessions").document(context_id)
+    context.set({"chat_id": 77, "thread_id": 5})
+    context.collection("drafts").document(draft_id).set({
+        "draft_id": draft_id, "audio_preview_version": 1, "state": "collecting",
+        "ordered_message_ids": [source_id], "dialog_number": 4,
+    })
+    context.collection("drafts").document(draft_id).collection("messages").document(
+        str(source_id)
+    ).set({
+        "message_id": source_id, "input_epoch": 1, "transcription_state": "pending",
+        "audio_input_state": "pending", "audio_file_id": "audio-third-send",
+        "audio_mime_type": "audio/ogg", "audio_file_extension": ".ogg",
+        "latest_input_message_id": source_id,
+        "audio_processing": {"stage": "pending", "fence": 0},
+    })
+    _seed_preview_ack(system, context_id, draft_id, [source_id])
+    operation_id = audio_source_operation_id(context_id, draft_id, source_id, 1)
+    record = create_outbox_record(
+        system.db, "source-third-send", target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+        generation=1, schedule_at=system.clock(), now=system.clock(),
+        context_id=context_id, operation_id=operation_id,
+    )
+    task = system._task_payload(record)
+    task.update({
+        "target_kind": OutboxTargetKind.TELEGRAM_DISPATCH.value,
+        "operation_id": operation_id, "draft_id": draft_id,
+        "source_id": source_id, "input_epoch": 1,
+    })
+    text = "third attempt transcript " * 350
+    parts = split_transcript(text)
+    assert len(parts) > 1
+    _queue_transcript(sdk_fakes, text)
+
+    create_part = system.repository.create_audio_preview_part_notification
+    seeded_notification_ids = set()
+
+    def seed_third_attempt(**kwargs):
+        row = create_part(**kwargs)
+        if kwargs["part_number"] == 1 and row["notification_id"] not in seeded_notification_ids:
+            system.db.collection("notification_outbox").document(
+                row["notification_id"]
+            ).update({"send_attempts_started": 2})
+            seeded_notification_ids.add(row["notification_id"])
+            return system.repository.get_notification(row["notification_id"])
+        return row
+
+    monkeypatch.setattr(system.repository, "create_audio_preview_part_notification", seed_third_attempt)
+    worker = TelegramAudioPreviewRuntime(
+        repository=system.repository, telegram_client=TelegramClient(BOT_TOKEN),
+        gemini_client_factory=make_client, clock=system.clock,
+    )
+    result = asyncio.run(worker.handle_task(task))
+    assert result.status == "completed" and not result.retryable
+    replies = system.replies_to(source_id)
+    assert [row["text"] for row in replies] == [part.body for part in parts]
+    notification = next(
+        (row.to_dict() or {} for row in system.db.collection("notification_outbox").stream()
+         if (row.to_dict() or {}).get("source_id") == source_id
+         and (row.to_dict() or {}).get("part_number") == 1),
+        None,
+    )
+    assert notification["state"] == "delivered"
+    assert notification["send_attempts_started"] == 3
