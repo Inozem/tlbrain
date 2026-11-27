@@ -1791,6 +1791,164 @@ def test_temporary_payload_cleanup_resumes_part_deletion_and_rejects_missing_aut
     assert cleaner.cleanup(cert) is True
 
 
+def test_temporary_payload_cleanup_resumes_exact_certified_transcript_parts(firestore_fake):
+    """Transcript pointers survive part deletion and clear atomically on resume."""
+    import hashlib
+    from google.cloud import firestore
+
+    from core.integrations.firestore.input_parts import stage_source_input_parts
+    from services.connectors.telegram.repository._save_commands import _manifest_digest
+    from services.connectors.telegram.runtime.save_cleanup import TemporarySavePayloadCleanup
+
+    client = firestore_fake.client_class()
+    context_id, draft_id, operation_id, intent_id = "42_11", "draft-text-cleanup", "save-text-cleanup", "intent-text-cleanup"
+    source_id, epoch = 77, 3
+    ordered_ids = [source_id]
+    manifest_digest = _manifest_digest(draft_id, ordered_ids)
+    certificate = {
+        "context_id": context_id, "draft_id": draft_id,
+        "manifest_digest": manifest_digest,
+        "save_intent_id": intent_id, "operation_id": operation_id,
+    }
+    session = client.collection("telegram_sessions").document(context_id)
+    draft_ref = session.collection("drafts").document(draft_id)
+    draft_ref.set({
+        "draft_id": draft_id, "manifest_digest": manifest_digest,
+        "ordered_message_ids": ordered_ids, "cleanup_state": "authorized",
+        "immutable_save_intent_id": intent_id,
+        "cleanup_authorization": {
+            "save_intent_id": intent_id, "operation_id": operation_id,
+            "origin_binding": {
+                "context_id": context_id, "draft_id": draft_id,
+                "manifest_digest": manifest_digest,
+            },
+        },
+    })
+    draft_ref.collection("save_manifests").document(operation_id).set({
+        "draft_id": draft_id, "save_operation_id": operation_id,
+        "manifest_digest": manifest_digest, "ordered_message_ids": ordered_ids,
+    })
+    session.collection("operations").document(operation_id).set({
+        "operation_id": operation_id, "target_draft_id": draft_id,
+        "draft_id": draft_id, "save_operation_id": operation_id,
+        "save_intent_id": intent_id,
+        "route_control": {"status": "ok", "kind": "save"},
+    })
+
+    source_ref = draft_ref.collection("messages").document(str(source_id))
+    transcript = "owned transcript " * 45_000
+    encoded = transcript.encode("utf-8")
+    staged = stage_source_input_parts(
+        client, context_id=context_id, draft_id=draft_id,
+        source_id=source_id, input_epoch=epoch, payload=encoded,
+    )
+    from core.integrations.firestore.input_parts import publish_source_input_manifest
+    @firestore.transactional
+    def publish(transaction):
+        publish_source_input_manifest(client, transaction, staged)
+    publish(client.transaction())
+    source_ref.set({
+        "message_id": source_id, "input_epoch": epoch,
+        "transcription_state": "completed", "audio_input_state": "transcribed",
+        "transcription_text": None, "transcription_ref": staged.input_ref,
+        "transcription_digest": hashlib.sha256(encoded).hexdigest(),
+        "transcription_byte_length": len(encoded),
+        "transcription_response_manifest": {"keep": "delivery metadata"},
+        "source_time": "2026-11-26T09:00:00Z",
+    })
+    source_parts = source_ref.collection("transcript_parts")
+    foreign_ref = (
+        f"telegram_sessions/{context_id}/drafts/{draft_id}/messages/{source_id}"
+        f"/transcript_parts/input-2-{'a' * 64}-manifest"
+    )
+    source_parts.document(f"input-2-{'a' * 64}-part-000000").set({
+        "input_ref": foreign_ref, "index": 0, "payload": b"different source epoch",
+    })
+
+    sibling = stage_source_input_parts(
+        client, context_id=context_id, draft_id=draft_id,
+        source_id=88, input_epoch=epoch,
+        payload=b"independently scoped sibling transcript",
+    )
+    from core.integrations.firestore.input_parts import publish_source_input_manifest
+    @firestore.transactional
+    def publish_sibling(transaction):
+        publish_source_input_manifest(client, transaction, sibling)
+    publish_sibling(client.transaction())
+    sibling_source_ref = draft_ref.collection("messages").document("88")
+    sibling_source_ref.set({"message_id": 88, "input_epoch": epoch,
+                            "transcription_ref": sibling.input_ref})
+
+    cleaner = TemporarySavePayloadCleanup(
+        client, context_id=context_id, batch_size=1,
+        authorize=lambda ctx, candidate: ctx == context_id and candidate == certificate,
+    )
+    part_collection = source_parts
+    source_ref.update({"transcription_ref": 17})
+    assert cleaner.cleanup_source_transcripts(certificate, [source_id]) is False
+    assert part_collection.document(
+        f"input-{epoch}-{staged.manifest['sha256']}-manifest"
+    ).get().exists
+    source_ref.update({"transcription_ref": staged.input_ref})
+    manifest_ref = part_collection.document(
+        f"input-{epoch}-{staged.manifest['sha256']}-manifest"
+    )
+    manifest_ref.update({"part_count": 1})
+    assert cleaner.cleanup_source_transcripts(certificate, [source_id]) is False
+    assert source_ref.get().to_dict()["transcription_ref"] == staged.input_ref
+    assert manifest_ref.get().exists
+    for index in range(staged.manifest["part_count"]):
+        assert part_collection.document(
+            f"input-{epoch}-{staged.manifest['sha256']}-part-{index:06d}"
+        ).get().exists
+    manifest_ref.update({"part_count": staged.manifest["part_count"]})
+    expected_first_part = part_collection.document(
+        f"input-{epoch}-{staged.manifest['sha256']}-part-000000"
+    )
+    expected_first_row = expected_first_part.get().to_dict()
+    expected_first_part.update({"input_ref": None})
+    assert cleaner.cleanup_source_transcripts(certificate, [source_id]) is False
+    assert source_ref.get().to_dict()["transcription_ref"] == staged.input_ref
+    assert part_collection.document(
+        f"input-{epoch}-{staged.manifest['sha256']}-manifest"
+    ).get().exists
+    expected_first_part.set(expected_first_row)
+    firestore_fake.fail_next(
+        "batch_commit", path=f"{part_collection.path}/input-{epoch}-{staged.manifest['sha256']}-part-000000",
+        phase="after",
+    )
+    with pytest.raises(RuntimeError, match="injected after batch_commit failure"):
+        cleaner.cleanup_source_transcripts(certificate, [source_id])
+
+    # One exact part deletion committed without acknowledgment. The source
+    # pointer and manifest retain enough proof to resume with live parts left.
+    assert source_ref.get().to_dict()["transcription_ref"] == staged.input_ref
+    assert not part_collection.document(
+        f"input-{epoch}-{staged.manifest['sha256']}-part-000000"
+    ).get().exists
+    assert part_collection.document(
+        f"input-{epoch}-{staged.manifest['sha256']}-part-000001"
+    ).get().exists
+    assert part_collection.document("input-3-" + staged.manifest["sha256"] + "-manifest").get().exists
+    assert cleaner.cleanup_source_transcripts(certificate, [source_id]) is True
+    assert cleaner.cleanup(certificate) is True
+    cleaned = source_ref.get().to_dict()
+    assert "transcription_ref" not in cleaned
+    assert "transcription_text" not in cleaned
+    assert "transcription_state" not in cleaned
+    assert cleaned["transcription_response_manifest"] == {"keep": "delivery metadata"}
+    assert cleaned["source_time"] == "2026-11-26T09:00:00Z"
+    assert not part_collection.document("input-3-" + staged.manifest["sha256"] + "-manifest").get().exists
+    assert part_collection.document(f"input-2-{'a' * 64}-part-000000").get().exists
+
+    sibling_collection = sibling_source_ref.collection("transcript_parts")
+    assert sibling_collection.document(
+        f"input-{epoch}-{sibling.manifest['sha256']}-manifest"
+    ).get().exists
+    assert cleaner.cleanup(certificate) is True
+    assert sibling_source_ref.get().to_dict()["transcription_ref"] == sibling.input_ref
+
+
 def test_cleanup_finds_fenced_allocation_when_stage_descriptor_was_never_published(
     firestore_fake,
 ):

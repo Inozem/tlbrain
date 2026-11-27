@@ -7,7 +7,16 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from core.integrations.firestore.input_parts import MAX_PART_BYTES
+from google.cloud import firestore
+from core.integrations.firestore.input_parts import (
+    MAX_PART_BYTES,
+    _source_input_ref_parts,
+    _source_input_scope,
+    _source_input_storage,
+    _validate_ready_manifest,
+    _validate_source_scope_and_schema,
+)
+from services.connectors.telegram.repository._save_commands import _manifest_digest
 from services.connectors.telegram.runtime.ledger import _INLINE_CHECKPOINT_VALUE_BYTES
 from services.connectors.telegram.save_checkpoints import stage_payload_ref
 
@@ -67,6 +76,20 @@ class TemporarySavePayloadCleanup:
         self._mark_allocations_purged(allocations)
         return complete
 
+    def cleanup_source_transcripts(
+        self, certificate: Mapping[str, Any], source_ids: list[int],
+    ) -> bool:
+        """Clean text parts for a page of frozen source IDs before its deletion."""
+        scope = self._authorized_cleanup_scope(certificate)
+        if scope is None or not isinstance(source_ids, list):
+            return False
+        allowed_ids = set(scope["ordered_message_ids"])
+        if (not source_ids or any(type(item) is not int or item not in allowed_ids
+                                  for item in source_ids)
+                or len(set(source_ids)) != len(source_ids)):
+            return False
+        return self._cleanup_source_transcripts(scope, source_ids)
+
     def _authorized_cleanup_scope(
         self, certificate: Mapping[str, Any],
     ) -> dict[str, Any] | None:
@@ -103,14 +126,173 @@ class TemporarySavePayloadCleanup:
         if operation_id not in operation_ids:
             return None
         ordered_ids = manifest.get("ordered_message_ids")
+        if (not isinstance(ordered_ids, list) or not ordered_ids
+                or any(type(item) is not int or item < 1 for item in ordered_ids)
+                or len(set(ordered_ids)) != len(ordered_ids)):
+            return None
         allowed_audio = ({f"telegram.audio.{item}" for item in ordered_ids if type(item) is int}
                          if isinstance(ordered_ids, list) else set())
         return {
             "context_id": context_id, "draft_id": draft_id, "digest": digest,
             "intent_id": intent_id, "operation_id": operation_id,
             "session": session, "operation_ids": operation_ids,
-            "allowed_audio": allowed_audio,
+            "allowed_audio": allowed_audio, "ordered_message_ids": ordered_ids,
+            "membership_digest_valid": _manifest_digest(draft_id, ordered_ids) == digest,
         }
+
+    def _cleanup_source_transcripts(
+        self, scope: Mapping[str, Any], source_ids: list[int],
+    ) -> bool:
+        """Purge only transcript parts owned by this certificate's frozen sources."""
+        context_id, draft_id = scope["context_id"], scope["draft_id"]
+        messages = (scope["session"].collection("drafts").document(draft_id)
+                    .collection("messages"))
+        for source_id in source_ids:
+            source_ref = messages.document(str(source_id))
+            source_snapshot = source_ref.get()
+            if not source_snapshot.exists:
+                # A previous cleanup invocation may already have removed this
+                # source after its transcript parts were fully cleaned.
+                continue
+            source = source_snapshot.to_dict() or {}
+            if source.get("message_id") != source_id:
+                return False
+            input_ref = source.get("transcription_ref")
+            if input_ref is not None and not isinstance(input_ref, str):
+                return False
+            if input_ref is None:
+                continue
+            if type(source.get("input_epoch")) is not int or source["input_epoch"] < 1:
+                return False
+            try:
+                expected_scope = _source_input_scope(
+                    context_id, draft_id, source_id, source["input_epoch"],
+                )
+            except ValueError:
+                return False
+            if (source.get("transcription_state") != "completed"
+                    or not isinstance(source.get("transcription_digest"), str)
+                    or type(source.get("transcription_byte_length")) is not int):
+                return False
+            if not scope["membership_digest_valid"]:
+                return False
+            try:
+                ref_context, ref_draft, ref_source, ref_epoch, ref_digest = (
+                    _source_input_ref_parts(input_ref)
+                )
+                manifest_ref, parts_collection, part_prefix, _digest, ref_scope = (
+                    _source_input_storage(self.client, input_ref)
+                )
+            except (TypeError, ValueError):
+                return False
+            if source.get("transcription_text") is not None:
+                return False
+            if ((ref_context, ref_draft, ref_source, ref_epoch) !=
+                    (context_id, draft_id, source_id, source["input_epoch"])
+                    or ref_digest != source["transcription_digest"]
+                    or ref_scope != expected_scope):
+                return False
+            manifest_snapshot = manifest_ref.get()
+            if not manifest_snapshot.exists:
+                return False
+            manifest = manifest_snapshot.to_dict() or {}
+            try:
+                _validate_source_scope_and_schema(manifest, expected_scope, ref_scope)
+                part_count, byte_length, digest = _validate_ready_manifest(
+                    input_ref, manifest, expected_binding=ref_scope, ref_digest=ref_digest,
+                )
+            except ValueError:
+                return False
+            expected_part_count = max(1, (byte_length + MAX_PART_BYTES - 1) // MAX_PART_BYTES)
+            if (part_count != expected_part_count
+                    or byte_length != source["transcription_byte_length"]
+                    or digest != source["transcription_digest"]):
+                return False
+
+            if not self._delete_transcript_parts(
+                    parts_collection, part_prefix, input_ref,
+                    part_count=part_count):
+                return False
+
+            if not self._clear_source_transcript(
+                    source_ref, manifest_ref, scope=expected_scope, input_ref=input_ref,
+                    digest=ref_digest, part_count=part_count, byte_length=byte_length):
+                return False
+        return True
+
+    def _delete_transcript_parts(
+        self, parts_collection: Any, part_prefix: str, input_ref: str, *,
+        part_count: int,
+    ) -> bool:
+        """Read and delete exact part IDs in bounded resumable pages."""
+        if type(part_count) is not int or part_count < 1:
+            return False
+        for offset in range(0, part_count, self.batch_size):
+            pending = []
+            for index in range(offset, min(offset + self.batch_size, part_count)):
+                part_ref = parts_collection.document(f"{part_prefix}{index:06d}")
+                snapshot = part_ref.get()
+                if not snapshot.exists:
+                    continue
+                part = snapshot.to_dict() or {}
+                # An expected canonical child with a malformed or foreign body
+                # blocks cleanup; it must never be mistaken for an unrelated row.
+                if (part.get("input_ref") != input_ref
+                        or type(part.get("index")) is not int
+                        or part.get("index") != index
+                        or not isinstance(part.get("payload"), bytes)
+                        or len(part["payload"]) > MAX_PART_BYTES):
+                    return False
+                pending.append(part_ref)
+            if pending:
+                batch = self.client.batch()
+                for part_ref in pending:
+                    batch.delete(part_ref)
+                batch.commit()
+        return True
+
+    def _clear_source_transcript(
+        self, source_ref: Any, manifest_ref: Any, *, scope: Mapping[str, Any],
+        input_ref: str, digest: str, part_count: int, byte_length: int,
+    ) -> bool:
+        """Atomically remove the transcript pointer with its final manifest."""
+        @firestore.transactional
+        def _finish(transaction: Any) -> bool:
+            source_snapshot = source_ref.get(transaction=transaction)
+            manifest_snapshot = manifest_ref.get(transaction=transaction)
+            if not source_snapshot.exists or not manifest_snapshot.exists:
+                return False
+            source = source_snapshot.to_dict() or {}
+            manifest = manifest_snapshot.to_dict() or {}
+            if (source.get("message_id") != scope["source_id"]
+                    or source.get("input_epoch") != scope["input_epoch"]
+                    or source.get("transcription_ref") != input_ref
+                    or source.get("transcription_text") is not None
+                    or source.get("transcription_state") != "completed"
+                    or source.get("transcription_digest") != digest
+                    or source.get("transcription_byte_length") != byte_length):
+                return False
+            try:
+                _validate_source_scope_and_schema(manifest, scope, scope)
+                current_count, current_length, current_digest = _validate_ready_manifest(
+                    input_ref, manifest, expected_binding=scope, ref_digest=digest,
+                )
+            except ValueError:
+                return False
+            if (current_count != part_count or current_length != byte_length
+                    or current_digest != digest):
+                return False
+            source.pop("transcription_text", None)
+            source.pop("transcription_ref", None)
+            source.pop("transcription_state", None)
+            source.pop("transcription_digest", None)
+            source.pop("transcription_byte_length", None)
+            source.pop("audio_input_state", None)
+            transaction.set(source_ref, source)
+            transaction.delete(manifest_ref)
+            return True
+
+        return _finish(self.client.transaction(max_attempts=5))
 
     def _collect_cleanup_mutations(
         self, scope: Mapping[str, Any],

@@ -610,6 +610,122 @@ class _TelegramDraftMixin:
         batch.commit()
 
 
+    def _certified_source_membership(
+        self, context_id: str, certificate: Any,
+    ) -> tuple[str, list[int]] | None:
+        """Return frozen source IDs only for this persisted authorized certificate."""
+        try:
+            data = (asdict(certificate) if hasattr(certificate, "__dataclass_fields__")
+                    else dict(certificate))
+            context_id = _identifier(context_id, "context_id")
+            draft_id = _identifier(data.get("draft_id"), "draft_id")
+            intent_id = _identifier(data.get("save_intent_id"), "save_intent_id")
+            operation_id = _identifier(data.get("operation_id"), "operation_id")
+            digest = data.get("manifest_digest")
+            if (data.get("context_id") != context_id or not isinstance(digest, str)
+                    or not digest):
+                return None
+        except (TypeError, ValueError):
+            return None
+        context_ref = self.client.collection(SESSIONS).document(context_id)
+        draft_ref = context_ref.collection("drafts").document(draft_id)
+        manifest_ref = draft_ref.collection("save_manifests").document(operation_id)
+        context_snapshot = context_ref.get()
+        draft_snapshot = draft_ref.get()
+        manifest_snapshot = manifest_ref.get()
+        if not (context_snapshot.exists and draft_snapshot.exists and manifest_snapshot.exists):
+            return None
+        draft = draft_snapshot.to_dict() or {}
+        manifest = manifest_snapshot.to_dict() or {}
+        if (draft.get("cleanup_state") not in {"authorized", "cleaned"}
+                or not _persisted_cleanup_binding_matches(
+                    context_id=context_id, draft_id=draft_id, intent_id=intent_id,
+                    operation_id=operation_id, manifest_digest=digest,
+                    telegram_certificate=data,
+                    authorization=draft.get("cleanup_authorization") or {},
+                    draft=draft, manifest=manifest,
+                )):
+            return None
+        ordered_ids = manifest.get("ordered_message_ids")
+        if (not isinstance(ordered_ids, list)
+                or any(type(value) is not int or value < 1 for value in ordered_ids)
+                or len(set(ordered_ids)) != len(ordered_ids)):
+            return None
+        from services.connectors.telegram.repository._save_commands import _manifest_digest
+        if _manifest_digest(draft_id, ordered_ids) != digest:
+            return None
+        return draft_id, ordered_ids
+
+
+    def list_certified_source_pages(
+        self, context_id: str, certificate: Any, *, cursor: int | None = None,
+        limit: int = 200,
+    ) -> tuple[list[dict[str, Any]] | None, int]:
+        """Read one bounded page from exactly the source IDs frozen by the certificate."""
+        limit = min(_integer(limit, "limit", minimum=1), 400)
+        authorized = self._certified_source_membership(context_id, certificate)
+        if authorized is None:
+            return None, 0
+        draft_id, ordered_ids = authorized
+        if cursor is None:
+            cursor = 0
+        if type(cursor) is not int or not 0 <= cursor <= len(ordered_ids):
+            return [], len(ordered_ids)
+        page_ids = ordered_ids[cursor:cursor + limit]
+        source_collection = (self.client.collection(SESSIONS).document(context_id)
+                             .collection("drafts").document(draft_id)
+                             .collection("messages"))
+        rows = []
+        for source_id in page_ids:
+            snapshot = source_collection.document(str(source_id)).get()
+            if not snapshot.exists:
+                continue
+            row = snapshot.to_dict() or {}
+            if row.get("message_id") != source_id:
+                return None, len(ordered_ids)
+            rows.append(row)
+        return rows, cursor + len(page_ids)
+
+
+    def delete_certified_source_page(
+        self, context_id: str, certificate: Any,
+        messages: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Delete only existing rows whose IDs remain in the persisted frozen membership."""
+        if len(messages) > 400:
+            raise ValueError("cleanup page exceeds the safe write limit")
+        authorized = self._certified_source_membership(context_id, certificate)
+        if authorized is None:
+            return False
+        draft_id, ordered_ids = authorized
+        allowed = set(ordered_ids)
+        message_ids = []
+        try:
+            for row in messages:
+                message_id = _integer(row.get("message_id"), "message_id", minimum=1)
+                if message_id not in allowed or message_id in message_ids:
+                    return False
+                message_ids.append(message_id)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        source_collection = (self.client.collection(SESSIONS).document(context_id)
+                             .collection("drafts").document(draft_id)
+                             .collection("messages"))
+        batch = self.client.batch()
+        for message_id in message_ids:
+            source_ref = source_collection.document(str(message_id))
+            current_snapshot = source_ref.get()
+            if current_snapshot.exists:
+                current = current_snapshot.to_dict() or {}
+                if (current.get("message_id") != message_id
+                        or current.get("transcription_ref") is not None):
+                    return False
+            batch.delete(source_ref)
+        if message_ids:
+            batch.commit()
+        return True
+
+
     def list_prepared_pages(self, context_id: str, draft_id: str, *, limit: int = 200) -> list[Any]:
         """Read the first bounded page of prepared utterance documents."""
         context_id, draft_id = _identifier(context_id, "context_id"), _identifier(draft_id, "draft_id")

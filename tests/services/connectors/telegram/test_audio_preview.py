@@ -2286,7 +2286,10 @@ def _click_receipt_save_and_index(runtime, sdk_fakes, monkeypatch, *, receipt,
     }
     draft = repository.get_draft(context_id, draft_id)
     assert draft["state"] == "cleaned"
-    assert repository.list_messages(context_id, draft_id) == []
+    messages = (runtime.db.collection("telegram_sessions").document(context_id)
+                .collection("drafts").document(draft_id).collection("messages"))
+    assert all(not messages.document(str(source_id)).get().exists
+               for source_id in draft["ordered_message_ids"])
     return repository
 
 
@@ -2383,6 +2386,49 @@ def test_exhausted_audio_cleanup_still_allows_real_save_index_and_exact_parts_cl
     receipt_id = context["latest_receipt_notification_id"]
     receipt = repository.get_notification(receipt_id)
     assert receipt and receipt.get("receipt_control_token")
+    # Seed a same-draft off-manifest source at the real adapter boundary, after
+    # page selection but before the first certified source page is deleted.
+    off_manifest_id = message_id + 1
+    off_manifest_source = (runtime.db.collection("telegram_sessions").document(context_id)
+                           .collection("drafts").document(draft_id)
+                           .collection("messages").document(str(off_manifest_id)))
+    off_manifest_state = {}
+    from services.connectors.telegram.runtime.save_repository import FirestoreTelegramSaveRepository
+    original_page_cleanup = FirestoreTelegramSaveRepository.cleanup_certified_source_page
+
+    async def seed_before_certified_page(adapter, page_context, certificate, page):
+        if not off_manifest_state:
+            off_manifest = stage_source_input_parts(
+                runtime.db, context_id=page_context, draft_id=draft_id,
+                source_id=off_manifest_id, input_epoch=1,
+                payload=b"same draft but outside the frozen Save composition" * 500,
+            )
+
+            @firestore.transactional
+            def publish_off_manifest(transaction):
+                publish_source_input_manifest(runtime.db, transaction, off_manifest)
+                transaction.set(off_manifest_source, {
+                    "message_id": off_manifest_id, "input_epoch": 1,
+                    "transcription_state": "completed",
+                    "transcription_ref": off_manifest.input_ref,
+                    "transcription_digest": off_manifest.manifest["sha256"],
+                    "transcription_byte_length": off_manifest.manifest["byte_length"],
+                })
+
+            publish_off_manifest(runtime.db.transaction())
+            off_manifest_state["manifest_id"] = off_manifest.input_ref.rsplit("/", 1)[1]
+            parts = off_manifest_source.collection("transcript_parts")
+            off_manifest_state["part_ids"] = {
+                row.id for row in parts.stream()
+                if row.id != off_manifest_state["manifest_id"]
+            }
+        return await original_page_cleanup(adapter, page_context, certificate, page)
+
+    monkeypatch.setattr(
+        FirestoreTelegramSaveRepository, "cleanup_certified_source_page",
+        seed_before_certified_page,
+    )
+
     _click_receipt_save_and_index(
         runtime, sdk_fakes, monkeypatch, receipt=receipt,
         context_id=context_id, draft_id=draft_id, message_id=message_id,
@@ -2397,6 +2443,7 @@ def test_exhausted_audio_cleanup_still_allows_real_save_index_and_exact_parts_cl
                          loop_factory=_selector_loop)
     assert replay.status_code == 200, replay.text
     assert len(deletion_calls) == 3 and runtime.audio_requests == audio_requests
+
     from tests.services.connectors.telegram.test_save_workflow import (
         _assert_certificate_scoped_transcript_cleanup,
     )
@@ -2404,3 +2451,10 @@ def test_exhausted_audio_cleanup_still_allows_real_save_index_and_exact_parts_cl
         runtime.db, target_parts_snapshot, sibling_source_ref=sibling_source,
         sibling_manifest_id=sibling_manifest_id, sibling_part_ids=set(sibling_part_ids),
     )
+    off_manifest_collection = off_manifest_source.collection("transcript_parts")
+    off_manifest_manifest_id = off_manifest_state["manifest_id"]
+    assert off_manifest_source.get().exists
+    assert off_manifest_collection.document(off_manifest_manifest_id).get().exists
+    assert {row.id for row in off_manifest_collection.stream()} == {
+        off_manifest_manifest_id, *off_manifest_state["part_ids"],
+    }

@@ -543,6 +543,43 @@ class FirestoreTelegramSaveRepository:
             draft_id, cursor=cursor, limit=limit, context_id=self.context_id,
         )
 
+    async def list_certified_source_pages(
+        self, context_id: str, certificate: Any, *, cursor: Any, limit: int,
+    ):
+        if context_id != self.context_id:
+            return [], 0
+        return await _offload(
+            self.repository.list_certified_source_pages,
+            context_id, certificate, cursor=cursor, limit=limit,
+        )
+
+    async def cleanup_certified_source_page(
+        self, context_id: str, certificate: Any, page: Any,
+    ) -> bool:
+        if context_id != self.context_id:
+            return False
+        try:
+            source_ids = [row.get("message_id") for row in page]
+            data = (certificate if isinstance(certificate, Mapping) else
+                    {name: getattr(certificate, name)
+                     for name in certificate.__dataclass_fields__})
+        except (AttributeError, TypeError):
+            return False
+        from services.connectors.telegram.runtime.save_cleanup import TemporarySavePayloadCleanup
+        text_cleaned = await _offload(
+            TemporarySavePayloadCleanup(
+                self.client, context_id=self.context_id,
+                authorize=self.repository.authorize_cleanup,
+            ).cleanup_source_transcripts,
+            data, source_ids,
+        )
+        if text_cleaned is not True:
+            return False
+        return await _offload(
+            self.repository.delete_certified_source_page,
+            context_id, data, page,
+        )
+
     async def delete_draft_page(self, draft_id: str, messages: Any) -> None:
         await _offload(self.repository.delete_draft_page,
                        draft_id, messages, context_id=self.context_id)
