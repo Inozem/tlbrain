@@ -14,6 +14,7 @@ from core.integrations.firestore.outbox import (
     OUTBOX_COLLECTION, OutboxTargetKind, prepare_outbox_record_in_transaction,
     write_prepared_outbox_record,
 )
+from services.connectors.telegram.audio_formats import normalize_audio_extension
 from services.connectors.telegram.repository._audio_preview import (
     AUDIO_LEASE_CHECKS,
     _check_id, _processing, _slot_ref, _source_refs, _stage_ref, _text_checkpoint_state,
@@ -159,6 +160,221 @@ class _TelegramAudioRecoveryMixin:
     def audio_recovery_request_outbox_ids(self, request_id: str) -> tuple[str, ...]:
         """Public bounded lookup used to repair the request's same outbox task."""
         return self._request_outbox_ids(_identifier(request_id, "request_id"))
+
+    def accept_audio_recovery_reply(
+        self, update_id: int, *, chat_id: int, user_id: int,
+        thread_id: int | None, reply_to_message_id: int,
+        message: Mapping[str, Any] | None, transport_timestamp: int | None,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Bind one manual audio reply to its confirmed recovery prompt and source."""
+        update_id = _integer(update_id, "update_id")
+        chat_id = _integer(chat_id, "chat_id", minimum=1)
+        user_id = _integer(user_id, "user_id", minimum=1)
+        reply_to_message_id = _integer(reply_to_message_id, "reply_to_message_id", minimum=1)
+        if thread_id is not None:
+            thread_id = _integer(thread_id, "thread_id", minimum=1)
+        now = _aware(now, "now")
+
+        # Telegram message IDs are unique within a chat, including across
+        # forum topics. Resolve one delivered prompt ledger row, then bind its
+        # exact request ID. A topic mismatch is consumed and rejected below.
+        notifications = list(
+            self.client.collection(NOTIFICATIONS)
+            .where("chat_id", "==", chat_id)
+            .where("message_id", "==", reply_to_message_id)
+            .where("state", "==", "delivered")
+            .limit(2)
+            .stream()
+        )
+        recovery_notifications = [
+            snapshot for snapshot in notifications
+            if isinstance((snapshot.to_dict() or {}).get("audio_recovery_request_id"), str)
+        ]
+        if not recovery_notifications:
+            return {"matched": False, "accepted": False}
+        if len(recovery_notifications) != 1:
+            return {"matched": True, "accepted": False}
+        notification_snapshot = recovery_notifications[0]
+        prompt_notification = notification_snapshot.to_dict() or {}
+        request_id = prompt_notification.get("audio_recovery_request_id")
+        if not isinstance(request_id, str) or not request_id:
+            return {"matched": True, "accepted": False}
+        request_ref = self.client.collection(AUDIO_RECOVERY_REQUESTS).document(request_id)
+        request_snapshot = request_ref.get()
+        candidate = request_snapshot.to_dict() or {} if request_snapshot.exists else {}
+        context_id, draft_id, source_id = (
+            candidate.get("context_id"), candidate.get("draft_id"), candidate.get("source_id"),
+        )
+        if (not isinstance(context_id, str) or not isinstance(draft_id, str)
+                or type(source_id) is not int or source_id < 1
+                or candidate.get("request_id") != request_id):
+            return {"matched": True, "accepted": False}
+        context_ref = self.client.collection(SESSIONS).document(context_id)
+        draft_ref, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+        notification_id = notification_snapshot.id
+        notification_ref = self.client.collection(NOTIFICATIONS).document(notification_id)
+        carrier: dict[str, Any] | None = None
+        if isinstance(message, Mapping):
+            file_id = message.get("audio_file_id")
+            unique_id = message.get("audio_file_unique_id")
+            sent_at = transport_timestamp
+            if (type(message.get("message_id")) is int and message["message_id"] > 0
+                    and type(sent_at) is int and sent_at > 0
+                    and isinstance(file_id, str) and file_id
+                    and isinstance(unique_id, str) and unique_id):
+                carrier = {
+                    "message_id": message["message_id"], "file_id": file_id,
+                    "file_unique_id": unique_id, "date": sent_at,
+                    "mime_type": message.get("audio_mime_type"),
+                    "file_extension": message.get("audio_file_extension"),
+                    "file_size": message.get("audio_file_size"),
+                    "replace_metadata": True,
+                }
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> dict[str, Any]:
+            request_snap = request_ref.get(transaction=transaction)
+            notification_snap = notification_ref.get(transaction=transaction)
+            context_snap = context_ref.get(transaction=transaction)
+            draft_snap = draft_ref.get(transaction=transaction)
+            source_snap = source_ref.get(transaction=transaction)
+            if not all(snap.exists for snap in (
+                request_snap, notification_snap, context_snap, draft_snap, source_snap,
+            )):
+                return {"matched": True, "accepted": False}
+            request = request_snap.to_dict() or {}
+            notification = notification_snap.to_dict() or {}
+            context, draft, source = (
+                context_snap.to_dict() or {}, draft_snap.to_dict() or {}, source_snap.to_dict() or {},
+            )
+            binding = request.get("source_binding")
+            binding = binding if isinstance(binding, Mapping) else {}
+            valid_binding = (
+                request.get("request_id") == request_id
+                and request.get("context_id") == context_id
+                and request.get("draft_id") == draft_id
+                and request.get("source_id") == source_id
+                and request.get("kind") in {"awaiting_resend", "retry_transcription"}
+                and notification.get("state") == "delivered"
+                and notification.get("message_id") == reply_to_message_id
+                and notification.get("chat_id") == chat_id
+                and notification.get("thread_id") == thread_id
+                and notification.get("context_id") == context_id
+                and notification.get("audio_recovery_request_id") == request_id
+                and notification_id in {
+                    request.get("notification_id"), request.get("manual_notification_id"),
+                }
+                and notification.get("draft_id", draft_id) == draft_id
+                and notification.get("source_id", source_id) == source_id
+                and context.get("chat_id") == chat_id
+                and context.get("thread_id") == thread_id
+                and binding.get("chat_id") == chat_id
+                and binding.get("thread_id") == thread_id
+                and binding.get("owner_user_id") == user_id
+                and draft.get("draft_id") == draft_id
+                and draft.get("state") == "collecting"
+                and draft.get("audio_preview_version") == 1
+                and source.get("message_id") == source_id
+                and source.get("intake_user_id") == user_id
+                and source_id in draft.get("ordered_message_ids", ())
+            )
+            if not valid_binding:
+                return {"matched": True, "accepted": False}
+
+            # Webhook retries with a fresh update ID must repair the same source
+            # outbox, not create another carrier epoch.
+            if (request.get("manual_accepted_carrier_id") is not None
+                    and request.get("manual_accepted_carrier_id") == (
+                        carrier.get("message_id") if carrier is not None else None
+                    )
+                    and source.get("latest_input_message_id") == request.get(
+                        "manual_accepted_carrier_id")
+                    and source.get("input_epoch") == request.get("accepted_epoch")):
+                return {"matched": True, "accepted": True, "outbox_id":
+                        request.get("source_work_outbox_id"), "request_id": request_id}
+
+            state = request.get("state")
+            if state not in {"waiting", "forwarding", "awaiting_manual"} or carrier is None:
+                return {"matched": True, "accepted": False}
+            current_epoch = request.get("accepted_epoch")
+            if type(current_epoch) is not int or current_epoch < 1:
+                current_epoch = request.get("input_epoch")
+            if (type(current_epoch) is not int or current_epoch < 1
+                    or source.get("input_epoch") != current_epoch
+                    or source.get("audio_recovery_request_id") != request_id
+                    or source.get("transcription_text") is not None
+                    or _text_checkpoint_state(
+                        self.client, transaction, source, context_id=context_id,
+                        draft_id=draft_id, source_id=source_id, input_epoch=current_epoch,
+                    ) != "absent"):
+                return {"matched": True, "accepted": False}
+            kind = request.get("kind")
+            if (kind == "awaiting_resend"
+                    and source.get("audio_input_state") != "awaiting_resend"):
+                return {"matched": True, "accepted": False}
+            local_handoff_waiting = (
+                kind == "retry_transcription"
+                and state == "awaiting_manual"
+                and request.get("local_input_reuse_abandoned") is True
+                and source.get("audio_input_state") == "awaiting_resend"
+                and source.get("transcription_state") == "pending"
+            )
+            if (kind == "retry_transcription"
+                    and source.get("transcription_state") != "failed"
+                    and not local_handoff_waiting):
+                return {"matched": True, "accepted": False}
+
+            known_file_unique_id = (
+                source.get("latest_input_file_unique_id") or source.get("audio_file_unique_id")
+            )
+            known_file_id = source.get("latest_input_file_id") or source.get("audio_file_id")
+            correction_requested = (
+                request.get("manual_reason") == "known_invalid"
+                and request.get("forward_stage") == "known_invalid"
+            )
+            if correction_requested:
+                # A new Telegram file_id can still name the same invalid bytes;
+                # only a genuinely different stable identity is a correction.
+                invalid_unique_ids = {
+                    value for value in (
+                        known_file_unique_id, source.get("audio_file_unique_id"),
+                    ) if isinstance(value, str) and value
+                }
+                invalid_file_ids = {
+                    value for value in (
+                        source.get("latest_input_file_id"), source.get("audio_file_id"),
+                    ) if isinstance(value, str) and value
+                }
+                if (carrier["file_unique_id"] in invalid_unique_ids
+                        or carrier["file_id"] in invalid_file_ids):
+                    return {"matched": True, "accepted": False}
+            elif (isinstance(known_file_unique_id, str) and known_file_unique_id
+                  and carrier["file_unique_id"] != known_file_unique_id):
+                return {"matched": True, "accepted": False}
+            elif not isinstance(known_file_unique_id, str) or not known_file_unique_id:
+                if not isinstance(known_file_id, str) or carrier["file_id"] != known_file_id:
+                    return {"matched": True, "accepted": False}
+
+            work_id = self._reserve_recovery_source_epoch(
+                transaction, request, source_ref, source,
+                context_id=context_id, draft_id=draft_id, source_id=source_id,
+                previous_epoch=current_epoch, now=now, carrier=carrier,
+            )
+            request.update({
+                "state": "accepted", "manual_accepted_update_id": update_id,
+                "manual_accepted_carrier_id": carrier["message_id"],
+                "accepted_carrier_id": carrier["message_id"],
+                "accepted_epoch": request["accepted_epoch"],
+                "source_work_outbox_id": work_id, "updated_at": now,
+            })
+            # Preserve forward_stage, including an unknown result. The manual
+            # carrier resolves input availability, not the earlier RPC outcome.
+            transaction.set(request_ref, request)
+            return {"matched": True, "accepted": True, "outbox_id": work_id,
+                    "request_id": request_id}
+
+        return _txn(self.client.transaction(max_attempts=5))
 
     def accept_audio_recovery_callback(
         self, update_id: int, *, callback_id: str, control_token: str, user_id: int,
@@ -811,7 +1027,10 @@ class _TelegramAudioRecoveryMixin:
                 media = carrier.get("voice") or carrier.get("audio")
                 file_id = media.get("file_id") if isinstance(media, Mapping) else None
                 file_unique_id = media.get("file_unique_id") if isinstance(media, Mapping) else None
-                expected_unique = source.get("audio_file_unique_id")
+                expected_unique = (
+                    source.get("latest_input_file_unique_id")
+                    or source.get("audio_file_unique_id")
+                )
                 if (type(message_id) is not int or message_id < 1 or type(sent) is not int
                         or sent <= 0 or not isinstance(file_id, str) or not file_id
                         or not isinstance(file_unique_id, str) or not file_unique_id
@@ -836,6 +1055,11 @@ class _TelegramAudioRecoveryMixin:
                     previous_epoch=active_epoch, now=now, carrier={
                         "message_id": message_id, "file_id": file_id,
                         "file_unique_id": file_unique_id, "date": sent,
+                        "mime_type": media.get("mime_type") if isinstance(media, Mapping) else None,
+                        "file_extension": normalize_audio_extension(
+                            media.get("file_name") if isinstance(media, Mapping) else None,
+                        ),
+                        "file_size": media.get("file_size") if isinstance(media, Mapping) else None,
                     }, preserve_epoch=preserve_epoch,
                 )
                 request_row.update({"state": "accepted", "accepted_epoch": next_epoch,
@@ -873,6 +1097,14 @@ class _TelegramAudioRecoveryMixin:
                 "latest_input_file_unique_id": carrier["file_unique_id"],
                 "latest_input_sent_at": datetime.fromtimestamp(carrier["date"], tz=now.tzinfo),
             })
+            metadata_fields = (
+                ("mime_type", "latest_input_mime_type"),
+                ("file_extension", "latest_input_file_extension"),
+                ("file_size", "latest_input_file_size"),
+            )
+            for carrier_field, source_field in metadata_fields:
+                if carrier.get("replace_metadata") or carrier.get(carrier_field) is not None:
+                    source[source_field] = carrier.get(carrier_field)
         if local_reuse:
             carrier_message_id = source.get("latest_input_message_id") or source_id
             file_id = source.get("latest_input_file_id") or source.get("audio_file_id")
@@ -1252,7 +1484,10 @@ class _TelegramAudioRecoveryMixin:
             "input_epoch": epoch, "original_message_id": (
                 original_message_id if type(original_message_id) is int else source_id
             ),
-            "bot_chat_message_id": source_id,
+            "bot_chat_message_id": (
+                source.get("latest_input_message_id")
+                if type(source.get("latest_input_message_id")) is int else source_id
+            ),
             "original_source_chat_id": original_chat_id,
             "original_time": original_date, "position": position,
             "position_count": count, "chat_id": context.get("chat_id"),

@@ -666,6 +666,15 @@ class TelegramAudioPreviewRuntime:
         if not isinstance(file_id, str) or not file_id:
             return TelegramAudioPreviewResult("terminal_input_missing", outbox_id)
         accepted_message = dict(source, audio_file_id=file_id)
+        for latest_field, source_field in (
+            ("latest_input_mime_type", "audio_mime_type"),
+            ("latest_input_file_extension", "audio_file_extension"),
+            ("latest_input_file_size", "audio_file_size"),
+        ):
+            if latest_field in source:
+                # A recovered carrier's metadata describes its own bytes. An
+                # explicit None clears stale hints from the original carrier.
+                accepted_message[source_field] = source[latest_field]
         if isinstance(source.get("latest_input_message_id"), int):
             accepted_message["message_id"] = source["latest_input_message_id"]
         execution = _SourceExecution(work, source, lease, accepted_message=accepted_message)

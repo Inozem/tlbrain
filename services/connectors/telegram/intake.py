@@ -134,6 +134,14 @@ class TelegramIntake:
             return None
         message, update_id, chat_id, user_id, thread_id = context
 
+        recovery_handled, recovery_result = self._route_audio_recovery_reply(
+            message, update_id=update_id, chat_id=chat_id,
+            user_id=user_id, thread_id=thread_id,
+        )
+        if recovery_handled:
+            self._publish_if_accepted(recovery_result)
+            return recovery_result
+
         handled, result = self._route_topic_event(
             message, update_id=update_id, chat_id=chat_id, thread_id=thread_id
         )
@@ -154,6 +162,42 @@ class TelegramIntake:
             message, update_id=update_id, chat_id=chat_id, user_id=user_id,
             thread_id=thread_id
         )
+
+    def _route_audio_recovery_reply(
+        self, message: Mapping[str, Any], *, update_id: int, chat_id: int,
+        user_id: int, thread_id: int | None,
+    ) -> tuple[bool, Any]:
+        """Consume replies to known recovery prompts before normal intake routing."""
+        reply = message.get("reply_to_message")
+        if not isinstance(reply, Mapping):
+            return False, None
+        prompt_id = _integer(reply.get("message_id"))
+        if prompt_id is None or prompt_id <= 0:
+            return False, None
+        audio = message.get("voice") or message.get("audio")
+        if not isinstance(audio, Mapping):
+            return False, None
+        reply_chat = reply.get("chat")
+        reference_valid = not (
+            reply_chat is not None
+            and (not isinstance(reply_chat, Mapping)
+                 or _integer(reply_chat.get("id")) != chat_id
+                 or (reply_chat.get("type") is not None
+                     and reply_chat.get("type") != "private"))
+        )
+        reply_thread = reply.get("message_thread_id")
+        if reply_thread is not None:
+            if (type(reply_thread) is not int or reply_thread < 0
+                    or normalize_thread_id(reply_thread) != thread_id):
+                reference_valid = False
+
+        normalized = normalize_forward(message) if reference_valid else None
+        result = self.repository.accept_audio_recovery_reply(
+            update_id, chat_id=chat_id, user_id=user_id, thread_id=thread_id,
+            reply_to_message_id=prompt_id, message=normalized,
+            transport_timestamp=_transport_timestamp(message), now=self.clock(),
+        )
+        return bool(result.get("matched")), result
 
     def handle_callback(self, update: Mapping[str, Any]) -> Any:
         """Preserve the established Save callback entry point."""

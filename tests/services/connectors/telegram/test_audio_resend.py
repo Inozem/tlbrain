@@ -1007,6 +1007,48 @@ def test_unavailable_or_unknown_forward_offers_manual_reply_without_blind_replay
 
 
 @pytest.mark.offline
+def test_manual_recovery_reply_reuses_source_epoch_and_original_position(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A reply to a confirmed recovery prompt replaces the carrier once."""
+    system = _system(firestore_fake, sdk_fakes, monkeypatch)
+    app = _recovery_app(system)
+    context_id, draft_id = _accept_mixed_sources(system, app)
+    _expire_started_input(system, app, context_id, draft_id)
+    _prompt, prompt_id = _send_message_for_source(system, 102)
+
+    replacement = _forward(
+        204, 1217, kind="audio", file_id="manual-resend-B",
+        date=NOW_TIMESTAMP + 60,
+    )["message"]
+    replacement["voice"]["file_unique_id"] = "same-audio-102"
+    replacement["reply_to_message"] = {
+        "message_id": prompt_id,
+        "chat": {"id": CHAT_ID, "type": "private"},
+        "message_thread_id": THREAD_ID,
+    }
+    work_start = len(system.tasks)
+    _queue_transcript(sdk_fakes, "manual replacement B")
+    assert system.webhook(app, {"update_id": 1217, "message": replacement}).status_code == 200
+    # Telegram can redeliver the same carrier in a distinct update envelope.
+    assert system.webhook(app, {"update_id": 1218, "message": replacement}).status_code == 200
+    _drain_new_durable_work(system, app, work_start)
+
+    _assert_recovered_carrier(
+        system, context_id, draft_id, carrier_message_id=204,
+        file_id="manual-resend-B", sent_at=NOW_TIMESTAMP + 60,
+        ordered_ids=(101, 102, 103),
+    )
+    rows = system.repository.list_messages(context_id, draft_id)
+    assert [row["message_id"] for row in rows] == [101, 102, 103]
+    source = next(row for row in rows if row["message_id"] == 102)
+    assert source.get("transcription_text") == "manual replacement B"
+    assert source.get("original_date") == datetime.fromtimestamp(
+        NOW_TIMESTAMP - 60, tz=timezone.utc,
+    )
+
+
+@pytest.mark.offline
 def test_retry_transcription_keeps_middle_voice_position_and_does_not_start_twice(
     firestore_fake, sdk_fakes, monkeypatch,
 ):
