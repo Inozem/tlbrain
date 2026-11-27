@@ -14,13 +14,15 @@ import asyncio
 import base64
 import copy
 import importlib
+import io
 import json
 import logging
 import os
 import re
 import socket
-import threading
 import struct
+import threading
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -84,6 +86,16 @@ def _download(data=AUDIO_BYTES, *, mime_type="audio/ogg", size=_AUTO_DOWNLOAD_SI
         "size": len(data) if size is _AUTO_DOWNLOAD_SIZE else size,
         "temporary_url": TEMP_URL,
     }
+
+
+def _wav_sample(sample):
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(16_000)
+        audio.writeframes(struct.pack("<8h", *([sample] * 8)))
+    return output.getvalue()
 
 
 def _camel_case(name):
@@ -343,6 +355,30 @@ class _Files:
             raise RuntimeError("synthetic cleanup error")
 
 
+def _cleanup_retry_fakes(target, *, succeed_on):
+    attempts = {"telegram": 0, "gemini": 0}
+
+    class RetryFiles(_Files):
+        async def delete(self, *, name, config=None):
+            attempts["gemini"] += 1
+            if target == "gemini" and (
+                succeed_on is None or attempts["gemini"] < succeed_on
+            ):
+                raise RuntimeError("private cleanup marker")
+            await super().delete(name=name, config=config)
+
+    class RetryTelegram(_Telegram):
+        async def cleanup_download(self, item):
+            attempts["telegram"] += 1
+            if target == "telegram" and (
+                succeed_on is None or attempts["telegram"] < succeed_on
+            ):
+                raise RuntimeError("private cleanup marker")
+            await super().cleanup_download(item)
+
+    return RetryTelegram, RetryFiles, attempts
+
+
 def _run(awaitable):
     return asyncio.run(awaitable, loop_factory=_selector_loop)
 
@@ -534,52 +570,278 @@ def test_inline_or_files_api_uses_serialized_wire_body_at_limit_boundaries():
             assert files.deleted == [uploaded_ref.name]
 
 
-@pytest.mark.parametrize("fail_generation", [False, True])
-def test_temporary_download_and_gemini_file_are_cleaned_after_success_or_error(fail_generation):
-    files = _Files()
-    models = _Models({AUDIO_BYTES: "ok"})
-    telegram = _Telegram({"file-1": _download()})
-    if fail_generation:
-        async def fail(**kwargs):
-            raise RuntimeError("synthetic generation error")
-        models.generate_content = fail
-    factory = _GeminiFactory(models, files)
-    # A tiny limit forces the temporary Files API path.
+def test_temporary_copies_are_cleaned_only_after_transcript_checkpoint():
+    events = []
+    models = _Models({AUDIO_BYTES: "committed transcript"})
+    download = _download()
+
+    class Repository(_Repository):
+        async def checkpoint_transcription(self, draft_id, message_id, text):
+            events.append(("checkpoint", text, [source.closed for source in files.upload_sources]))
+            await super().checkpoint_transcription(draft_id, message_id, text)
+
+    class EventFiles(_Files):
+        async def delete(self, *, name, config=None):
+            events.append(("gemini_delete", name, repository.checkpoints.copy()))
+            await super().delete(name=name, config=config)
+
+    class EventTelegram(_Telegram):
+        async def cleanup_download(self, item):
+            events.append(("telegram_cleanup", item, repository.checkpoints.copy()))
+            await super().cleanup_download(item)
+
+    files = EventFiles()
+    repository = Repository()
+    telegram = EventTelegram({"file-1": download})
     service = _service(
-        telegram, _Repository(), factory,
+        telegram, repository, _GeminiFactory(models, files),
         inline_request_limit_bytes=10,
     )
-    call = service.process_messages(
+
+    _run(service.process_messages(
         [_message(1)], draft_id="draft-cleanup", analyze=lambda rows: rows,
+    ))
+
+    assert events[0] == ("checkpoint", "committed transcript", [False])
+    cleanup_events = events[1:]
+    assert {event[0] for event in cleanup_events} == {"gemini_delete", "telegram_cleanup"}
+    assert len(cleanup_events) == 2
+    gemini_event = next(event for event in cleanup_events if event[0] == "gemini_delete")
+    telegram_event = next(event for event in cleanup_events if event[0] == "telegram_cleanup")
+    assert gemini_event[1] == files.uploaded[0][2].name
+    assert telegram_event[1] is download
+    assert gemini_event[2] == {1: "committed transcript"}
+    assert telegram_event[2] == {1: "committed transcript"}
+    assert files.deleted == [files.uploaded[0][2].name]
+    assert telegram.cleaned == [download]
+    assert all(source.closed for source in files.upload_sources)
+
+
+def test_failed_transcription_does_not_delete_temporary_copies():
+    files = _Files()
+    models = _Models()
+    provider_calls = []
+    async def fail(**kwargs):
+        provider_calls.append(kwargs)
+        raise RuntimeError("synthetic generation error")
+    models.generate_content = fail
+    telegram = _Telegram({"file-1": _download()})
+    service = _service(
+        telegram, _Repository(), _GeminiFactory(models, files),
+        inline_request_limit_bytes=10,
     )
 
-    if fail_generation:
-        with pytest.raises(RuntimeError, match="synthetic generation error"):
-            _run(call)
-    else:
-        _run(call)
+    with pytest.raises(RuntimeError, match="synthetic generation error"):
+        _run(service.process_messages(
+            [_message(1)], draft_id="draft-cleanup-failure", analyze=lambda rows: rows,
+        ))
 
-    assert len(factory.files.uploaded) == 1
-    assert factory.files.deleted == [factory.files.uploaded[0][2].name]
-    assert len(telegram.cleaned) == 1
-    for source in factory.files.upload_sources:
-        if hasattr(source, "closed"):
-            assert source.closed
-        elif isinstance(source, (str, Path)):
-            assert not Path(source).exists()
+    assert len(files.uploaded) == 1
+    assert files.deleted == []
+    assert telegram.cleaned == []
+    assert not files.upload_sources[0].closed
+    assert len(provider_calls) == 1
 
 
-def test_parent_loss_stops_transcription_but_deletes_owned_gemini_upload():
+def test_checkpoint_failure_preserves_local_and_known_external_audio_copy():
     files = _Files()
+    models = _Models({AUDIO_BYTES: "not durably saved"})
+    download = _download()
+
+    class FailedCheckpointRepository(_Repository):
+        async def checkpoint_transcription(self, draft_id, message_id, text):
+            raise OSError("synthetic checkpoint failure")
+
+    telegram = _Telegram({"file-1": download})
+    repository = FailedCheckpointRepository()
+    service = _service(
+        telegram, repository, _GeminiFactory(models, files),
+        inline_request_limit_bytes=10,
+    )
+
+    with pytest.raises(OSError, match="synthetic checkpoint failure"):
+        _run(service.process_messages(
+            [_message(1)], draft_id="draft-checkpoint-failure", analyze=lambda rows: rows,
+        ))
+
+    assert len(models.calls) == 1
+    assert repository.checkpoints == {}
+    assert files.deleted == []
+    assert telegram.cleaned == []
+    assert not files.upload_sources[0].closed
+
+
+def test_only_the_input_with_a_saved_transcript_is_cleaned_when_one_of_many_fails():
+    first_audio = _wav_sample(101)
+    second_audio = _wav_sample(202)
+    first_download = _download(first_audio, mime_type="audio/wav")
+    second_download = _download(second_audio, mime_type="audio/wav")
+    files = _Files()
+    class OneTranscriptModels(_Models):
+        async def generate_content(self, **kwargs):
+            marker = self._find_payload(kwargs["contents"])
+            if self.file_payloads.get(marker, marker) == second_audio:
+                self.calls.append(kwargs)
+                raise RuntimeError("synthetic second-source failure")
+            return await super().generate_content(**kwargs)
+
+    models = OneTranscriptModels({first_audio: "first transcript"})
+    telegram = _Telegram({"first": first_download, "second": second_download})
+    repository = _Repository()
+    service = _service(
+        telegram, repository, _GeminiFactory(models, files),
+        inline_request_limit_bytes=1,
+    )
+
+    with pytest.raises(RuntimeError, match="synthetic second-source failure"):
+        _run(service.process_messages(
+            [_message(1, file_id="first"), _message(2, file_id="second")],
+            draft_id="draft-one-success", analyze=lambda rows: rows,
+        ))
+
+    assert repository.checkpoints == {1: "first transcript"}
+    assert len(models.calls) == 2
+    uploaded_by_data = {data: reference.name for data, _mime, reference in files.uploaded}
+    assert files.deleted == [uploaded_by_data[first_audio]]
+    assert telegram.cleaned == [first_download]
+
+
+def test_confirmed_absence_of_temporary_copy_counts_as_cleanup_success(caplog):
+    class MissingFiles(_Files):
+        async def delete(self, *, name, config=None):
+            self.deleted.append(name)
+            raise FileNotFoundError(name)
+
+    class MissingTelegram(_Telegram):
+        async def cleanup_download(self, item):
+            self.cleaned.append(item)
+            raise FileNotFoundError("already absent")
+
+    files = MissingFiles()
+    download = _download()
+    telegram = MissingTelegram({"file-1": download})
+    models = _Models({AUDIO_BYTES: "committed transcript"})
+    service = _service(
+        telegram, _Repository(), _GeminiFactory(models, files),
+        inline_request_limit_bytes=10,
+    )
+    caplog.set_level(logging.WARNING)
+
+    _run(service.process_messages(
+        [_message(1)], draft_id="draft-missing-copy", analyze=lambda rows: rows,
+    ))
+
+    assert files.deleted == [files.uploaded[0][2].name]
+    assert telegram.cleaned == [download]
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("copy_kind", ["telegram", "gemini"])
+def test_temporary_copy_cleanup_retries_are_bounded_and_diagnostics_are_safe(
+    caplog, copy_kind,
+):
+    download = _download()
+    models = _Models({AUDIO_BYTES: "private transcript"})
+    telegram_type, files_type, attempts = _cleanup_retry_fakes(copy_kind, succeed_on=3)
+    files = files_type()
+    telegram = telegram_type({"file-1": download})
+    service = _service(
+        telegram, _Repository(), _GeminiFactory(models, files),
+        inline_request_limit_bytes=10,
+    )
+    caplog.set_level(logging.WARNING)
+
+    _run(service.process_messages(
+        [_message(1)], draft_id="draft-cleanup-retry", analyze=lambda rows: rows,
+    ))
+
+    assert attempts[copy_kind] == 3
+    assert attempts["gemini" if copy_kind == "telegram" else "telegram"] == 1
+    assert telegram.cleaned == [download]
+    assert files.deleted == [files.uploaded[0][2].name]
+    assert models.calls and len(models.calls) == 1
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("copy_kind", ["telegram", "gemini"])
+def test_third_cleanup_failure_warns_safely_and_replay_does_not_retry(caplog, copy_kind):
+    download = _download()
+    models = _Models({AUDIO_BYTES: "provider transcript"})
+    telegram_type, files_type, attempts = _cleanup_retry_fakes(copy_kind, succeed_on=None)
+    files = files_type()
+    telegram = telegram_type({"file-1": download})
+    repository = _Repository()
+    service = _service(
+        telegram, repository, _GeminiFactory(models, files),
+        inline_request_limit_bytes=10,
+    )
+    caplog.set_level(logging.WARNING)
+
+    _run(service.process_messages(
+        [_message(1)], draft_id="draft-cleanup-exhausted", analyze=lambda rows: rows,
+    ))
+    assert attempts[copy_kind] == 3
+    assert attempts["gemini" if copy_kind == "telegram" else "telegram"] == 1
+    cleanup_warnings = [
+        record for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and record.name.startswith("services.connectors.telegram.")
+        and "cleanup" in record.getMessage().lower()
+    ]
+    assert len(cleanup_warnings) == 1
+    warning = "\n".join(record.getMessage() for record in cleanup_warnings)
+    transcript = repository.checkpoints[1]
+    for secret in (
+        "private cleanup marker", transcript, BOT_TOKEN, TEMP_URL, repr(AUDIO_BYTES),
+    ):
+        assert secret not in warning
+    assert len(models.calls) == 1
+
+    before_replay = {
+        "attempts": attempts.copy(),
+        "downloads": list(telegram.requested),
+        "recognitions": len(models.calls),
+        "gemini_deletes": list(files.deleted),
+        "telegram_deletes": list(telegram.cleaned),
+    }
+    completed = {
+        **_message(1),
+        "transcription_state": "completed",
+        "transcription_text": transcript,
+    }
+    _run(service.process_messages(
+        [completed], draft_id="draft-cleanup-exhausted", analyze=lambda rows: rows,
+    ))
+    assert attempts == before_replay["attempts"]
+    assert telegram.requested == before_replay["downloads"]
+    assert len(models.calls) == before_replay["recognitions"]
+    assert files.deleted == before_replay["gemini_deletes"]
+    assert telegram.cleaned == before_replay["telegram_deletes"]
+    assert len([
+        record for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and record.name.startswith("services.connectors.telegram.")
+        and "cleanup" in record.getMessage().lower()
+    ]) == len(cleanup_warnings)
+
+
+def test_parent_loss_after_upload_skips_provider_and_all_owned_copy_cleanup():
     models = _Models({AUDIO_BYTES: "must not be generated"})
     telegram = _Telegram({"file-1": _download()})
+    upload_completed = False
+
+    class TrackingFiles(_Files):
+        async def upload(self, *, file, config=None):
+            nonlocal upload_completed
+            result = await super().upload(file=file, config=config)
+            upload_completed = True
+            return result
+
+    files = TrackingFiles()
     factory = _GeminiFactory(models, files)
-    checks = 0
 
     def assert_current():
-        nonlocal checks
-        checks += 1
-        if checks == 5:
+        if upload_completed:
             raise PermissionError("synthetic stale parent lease")
 
     service = _service(
@@ -590,9 +852,10 @@ def test_parent_loss_stops_transcription_but_deletes_owned_gemini_upload():
         _run(service._transcribe_message(_message(1)))
 
     assert len(files.uploaded) == 1
-    assert files.deleted == [files.uploaded[0][2].name]
+    assert files.deleted == []
     assert models.calls == []
-    assert len(telegram.cleaned) == 1
+    assert telegram.cleaned == []
+    assert not files.upload_sources[0].closed
 
 
 def test_audio_boundary_logs_exclude_tokens_urls_audio_and_transcript(caplog):
@@ -1283,7 +1546,7 @@ def test_audio_persistence_error_preserves_checkpoint_without_failure_checkpoint
     assert repository.failure_checkpoints == []
 
 
-def test_malformed_gemini_file_reference_fails_and_deletes_known_resource():
+def test_malformed_gemini_file_reference_fails_without_precommit_cleanup():
     class MalformedFiles(_Files):
         async def upload(self, *, file, config=None):
             self.uploaded.append((b"synthetic", "audio/ogg", SimpleNamespace(name="files/known", uri=None)))
@@ -1301,7 +1564,8 @@ def test_malformed_gemini_file_reference_fails_and_deletes_known_resource():
             [_message(1)], draft_id="draft-malformed-ref", analyze=lambda rows: rows,
         ))
 
-    assert files.deleted == ["files/known"]
+    assert files.deleted == []
+    assert not files.upload_sources[0].closed
     assert models.calls == []
 
 
