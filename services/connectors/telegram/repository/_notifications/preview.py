@@ -192,9 +192,20 @@ def _read_audio_preview_readiness_in_transaction(
     context: Mapping[str, Any], draft: Mapping[str, Any],
     just_closed_group_id: str | None = None,
     just_closed_group: Mapping[str, Any] | None = None,
+    allow_numbered_recovery: bool = False,
 ) -> dict[str, Any]:
     """Verify current ordered audio text, canonical parts, deliveries and groups."""
-    if draft.get("audio_preview_version") != 1:
+    recovery = draft.get("numbered_retry_preview_requirement")
+    recovery_enabled = bool(
+        allow_numbered_recovery and isinstance(recovery, Mapping)
+        and recovery.get("context_id") == context_id
+        and recovery.get("draft_id") == draft_id
+        and recovery.get("manifest_digest") == draft.get("manifest_digest")
+        and recovery.get("ordered_message_ids") == draft.get("ordered_message_ids")
+        and recovery.get("save_intent_id") == draft.get("immutable_save_intent_id")
+        and recovery.get("state") in {"awaiting_preview", "ready"}
+    )
+    if draft.get("audio_preview_version") != 1 and not recovery_enabled:
         return {"enabled": False, "ready": True, "retry_notification_ids": (),
                 "composition_sha256": None}
     raw_ids = draft.get("ordered_message_ids")
@@ -249,9 +260,13 @@ def _read_audio_preview_readiness_in_transaction(
                         retry_ids.append(notification_id)
         all_ready = all_ready and source_ready
         sources.append([source_id, source.get("input_epoch"), source.get("transcription_digest"), part_rows])
+    readiness_context = context
+    if recovery_enabled and context.get("pending_receipt_groups", 0) != 0:
+        readiness_context = dict(context)
+        readiness_context["pending_receipt_groups"] = 0
     groups_ready = _preview_groups_are_settled(
         repository, transaction, context_id=context_id, draft_id=draft_id,
-        context=context, just_closed_group_id=just_closed_group_id,
+        context=readiness_context, just_closed_group_id=just_closed_group_id,
         just_closed_group=just_closed_group,
     )
     composition = {
@@ -328,6 +343,17 @@ def _audio_preview_notification_is_current(
     context = context_snap.to_dict() or {}
     draft = draft_snap.to_dict() or {}
     source = source_snap.to_dict() or {}
+    recovery = draft.get("numbered_retry_preview_requirement")
+    numbered_recovery = bool(
+        isinstance(recovery, Mapping)
+        and recovery.get("context_id") == context_id
+        and recovery.get("draft_id") == draft_id
+        and recovery.get("manifest_digest") == draft.get("manifest_digest")
+        and recovery.get("ordered_message_ids") == draft.get("ordered_message_ids")
+        and recovery.get("save_intent_id") == draft.get("immutable_save_intent_id")
+        and recovery.get("retry_operation_id") == draft.get("active_save_operation_id")
+        and recovery.get("state") in {"awaiting_preview", "ready"}
+    )
     manifest = source.get("transcription_response_manifest")
     if not isinstance(manifest, Mapping):
         return False
@@ -348,8 +374,8 @@ def _audio_preview_notification_is_current(
         thread_id = None
     return bool(
         draft.get("draft_id") == draft_id
-        and draft.get("state") == "collecting"
-        and draft.get("audio_preview_version") == 1
+        and (draft.get("state") == "collecting" or numbered_recovery)
+        and (draft.get("audio_preview_version") == 1 or numbered_recovery)
         and isinstance(draft.get("ordered_message_ids"), list)
         and source_id in draft["ordered_message_ids"]
         and source.get("message_id") == source_id
@@ -422,10 +448,27 @@ class _NotificationPreviewMixin:
             part = next((item for item in parts
                          if isinstance(item, Mapping)
                          and item.get("part_number") == part_number), None) if isinstance(parts, list) else None
+            dialog_number = _integer(draft.get("dialog_number"), "dialog_number", minimum=1)
+            retry_preview = draft.get("numbered_retry_preview_requirement")
+            retry_preview_enabled = bool(
+                isinstance(retry_preview, Mapping)
+                and retry_preview.get("context_id") == context_id
+                and retry_preview.get("draft_id") == draft_id
+                and retry_preview.get("dialog_number") == dialog_number
+                and retry_preview.get("manifest_digest") == draft.get("manifest_digest")
+                and retry_preview.get("ordered_message_ids") == draft.get("ordered_message_ids")
+                and retry_preview.get("save_intent_id") == draft.get("immutable_save_intent_id")
+                and retry_preview.get("state") == "awaiting_preview"
+                and retry_preview.get("retry_operation_id")
+                    == draft.get("active_save_operation_id")
+            )
             if type(accepted_carrier) is not int or accepted_carrier < 1:
                 raise ValueError("preview source accepted carrier is invalid")
-            if (draft.get("draft_id") != draft_id or draft.get("state") != "collecting"
-                    or draft.get("audio_preview_version") != 1
+            if (draft.get("draft_id") != draft_id
+                    or (draft.get("state") != "collecting"
+                        and not retry_preview_enabled)
+                    or (draft.get("audio_preview_version") != 1
+                        and not retry_preview_enabled)
                     or source.get("message_id") != source_id
                     or source.get("input_epoch") != input_epoch
                     or source.get("transcription_state") != "completed"
@@ -469,7 +512,6 @@ class _NotificationPreviewMixin:
             thread_id = context.get("thread_id")
             if thread_id is not None:
                 thread_id = None if thread_id == 0 else _integer(thread_id, "thread_id", minimum=1)
-            dialog_number = _integer(draft.get("dialog_number"), "dialog_number", minimum=1)
             original_time_label = manifest.get("original_time_label")
             if original_time_label is not None and not isinstance(original_time_label, str):
                 raise ValueError("preview original time label is invalid")

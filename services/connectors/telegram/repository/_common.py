@@ -38,6 +38,21 @@ _SOURCE_FIELDS = frozenset({
 })
 
 
+def _numbered_retry_preview_binding_projection(binding: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the exact retry authorization identity without Firestore timestamps."""
+    fields = (
+        "context_id", "draft_id", "dialog_number", "ordered_message_ids",
+        "manifest_digest", "save_intent_id", "retry_operation_id", "state",
+        "owner_user_id", "recovery_request_ids", "recovery_request_id",
+        "recovery_notification_id", "composition_sha256", "save_notification_id",
+    )
+    return {
+        key: list(value) if key in {"ordered_message_ids", "recovery_request_ids"}
+        and isinstance(value, (list, tuple)) else value
+        for key in fields if (value := binding.get(key)) is not None
+    }
+
+
 def _aware(value: datetime, name: str) -> datetime:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be timezone-aware")

@@ -1117,9 +1117,21 @@ def test_numbered_retry_of_legacy_audio_failure_prompts_recovery_without_creatin
     )
     assert early_save_lease is not None and early_save_lease.operation_id == early_save.operation_id
 
+    from services.connectors.telegram.sessions import confirm_save_route
+
     async def route_early_save(*, operation_id, **_kwargs):
         assert operation_id == early_save.operation_id
-        return {"kind": "save", "dialog_number": 1}
+        confirmed = confirm_save_route(
+            repository, context_id=context_id, operation_id=operation_id,
+            owner=early_save_lease.owner, fence=early_save_lease.fence,
+            now=NOW, route_result={"kind": "save"},
+        )
+        route = {"status": "unconfirmed", "kind": "save", "dialog_number": 1}
+        assert repository.persist_route(
+            operation_id, route, context_id=context_id,
+            owner=early_save_lease.owner, fence=early_save_lease.fence, now=NOW,
+        )
+        return {**route, "confirmed": confirmed}
 
     early_result = _run(process_operation(
         operation_id=early_save.operation_id,
@@ -1132,8 +1144,8 @@ def test_numbered_retry_of_legacy_audio_failure_prompts_recovery_without_creatin
     early_operation = (client.collection(SESSIONS).document(context_id)
                        .collection("operations").document(early_save.operation_id).get().to_dict())
     early_control = early_operation.get("route_control") or {}
-    early_command = client.document(
-        f"{SESSIONS}/{context_id}/commands/2176",
+    early_command = _document(
+        client, f"{SESSIONS}/{context_id}/commands/2176",
     ).get().to_dict()
     assert early_control.get("dialog_number") == 1
     assert early_command["candidate"] == "Save dialog #1"
@@ -1160,10 +1172,25 @@ def test_numbered_retry_of_legacy_audio_failure_prompts_recovery_without_creatin
             owner="other-draft-save", now=NOW + timedelta(seconds=1),
         )
         assert other_save_lease is not None and other_save_lease.operation_id == other_save.operation_id
+        other_command_before = _document(
+            client, f"{SESSIONS}/{context_id}/commands/2288",
+        ).get().to_dict()
+        assert other_command_before["candidate"] == "Save dialog #2"
 
         async def route_other_save(*, operation_id, **_kwargs):
             assert operation_id == other_save.operation_id
-            return {"kind": "save", "dialog_number": 2}
+            route = {"status": "ok", "kind": "save", "dialog_number": 2}
+            assert repository.persist_route(
+                operation_id, route, context_id=context_id,
+                owner=other_save_lease.owner, fence=other_save_lease.fence,
+                now=NOW + timedelta(seconds=1),
+            )
+            confirmed = confirm_save_route(
+                repository, context_id=context_id, operation_id=operation_id,
+                owner=other_save_lease.owner, fence=other_save_lease.fence,
+                now=NOW + timedelta(seconds=1), route_result={"kind": "save"},
+            )
+            return {**route, "confirmed": confirmed}
 
         other_save_result = _run(process_operation(
             operation_id=other_save.operation_id,
@@ -1177,11 +1204,11 @@ def test_numbered_retry_of_legacy_audio_failure_prompts_recovery_without_creatin
         other_operation = (client.collection(SESSIONS).document(context_id)
                            .collection("operations").document(other_save.operation_id).get().to_dict())
         other_control = other_operation.get("route_control") or {}
-        other_command = client.document(
-            f"{SESSIONS}/{context_id}/commands/2288",
+        other_command = _document(
+            client, f"{SESSIONS}/{context_id}/commands/2288",
         ).get().to_dict()
         assert other_control.get("dialog_number") == 2
-        assert other_command["candidate"] == "Save dialog #2"
+        assert "candidate" not in other_command
         assert other_command["reply_to_message_id"] == other_card["message_id"]
         assert other_command["draft_id"] == other.draft_id
         assert not [row for row in sdk_fakes.trace if row["operation"] == "files.create"]
@@ -1284,10 +1311,25 @@ def test_numbered_retry_of_legacy_audio_failure_prompts_recovery_without_creatin
         owner="fresh-legacy-save", now=NOW + timedelta(seconds=32),
     )
     assert fresh_save_lease is not None and fresh_save_lease.operation_id == fresh_save.operation_id
+    fresh_command_before = _document(
+        client, f"{SESSIONS}/{context_id}/commands/2290",
+    ).get().to_dict()
+    assert fresh_command_before["candidate"] == "Save dialog #1"
 
     async def route_fresh_save(*, operation_id, **_kwargs):
         assert operation_id == fresh_save.operation_id
-        return {"kind": "save", "dialog_number": 1}
+        route = {"status": "ok", "kind": "save", "dialog_number": 1}
+        assert repository.persist_route(
+            operation_id, route, context_id=context_id,
+            owner=fresh_save_lease.owner, fence=fresh_save_lease.fence,
+            now=NOW + timedelta(seconds=32),
+        )
+        confirmed = confirm_save_route(
+            repository, context_id=context_id, operation_id=operation_id,
+            owner=fresh_save_lease.owner, fence=fresh_save_lease.fence,
+            now=NOW + timedelta(seconds=32), route_result={"kind": "save"},
+        )
+        return {**route, "confirmed": confirmed}
 
     fresh_result = _run(process_operation(
         operation_id=fresh_save.operation_id,
@@ -1301,11 +1343,11 @@ def test_numbered_retry_of_legacy_audio_failure_prompts_recovery_without_creatin
     fresh_operation = (client.collection(SESSIONS).document(context_id)
                        .collection("operations").document(fresh_save.operation_id).get().to_dict())
     fresh_control = fresh_operation.get("route_control") or {}
-    fresh_command = client.document(
-        f"{SESSIONS}/{context_id}/commands/2290",
+    fresh_command = _document(
+        client, f"{SESSIONS}/{context_id}/commands/2290",
     ).get().to_dict()
     assert fresh_control.get("dialog_number") == 1
-    assert fresh_command["candidate"] == "Save dialog #1"
+    assert "candidate" not in fresh_command
     assert fresh_command["reply_to_message_id"] == prompt_card["message_id"]
     assert fresh_command["draft_id"] == draft_id
     assert release_head(

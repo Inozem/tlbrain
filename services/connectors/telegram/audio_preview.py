@@ -422,8 +422,21 @@ class TelegramAudioPreviewRuntime:
         draft = await _storage_call(self.repository.get_draft, context_id, draft_id)
         messages = await _storage_call(self.repository.list_messages, context_id, draft_id)
         source = next((row for row in messages if row.get("message_id") == source_id), None)
+        recovery = (draft.get("numbered_retry_preview_requirement")
+                   if isinstance(draft, Mapping) else None)
+        numbered_recovery = bool(
+            isinstance(recovery, Mapping)
+            and recovery.get("context_id") == context_id
+            and recovery.get("draft_id") == draft_id
+            and recovery.get("manifest_digest") == draft.get("manifest_digest")
+            and recovery.get("ordered_message_ids") == draft.get("ordered_message_ids")
+            and recovery.get("save_intent_id") == draft.get("immutable_save_intent_id")
+            and recovery.get("retry_operation_id") == draft.get("active_save_operation_id")
+            and recovery.get("state") in {"awaiting_preview", "ready"}
+        )
         if (not isinstance(draft, Mapping) or draft.get("draft_id") != draft_id
-                or draft.get("audio_preview_version") != 1 or draft.get("state") != "collecting"
+                or (draft.get("audio_preview_version") != 1 and not numbered_recovery)
+                or (draft.get("state") != "collecting" and not numbered_recovery)
                 or source_id not in draft.get("ordered_message_ids", ())
                 or not isinstance(source, Mapping) or source.get("input_epoch") != epoch):
             return TelegramAudioPreviewResult("stale", outbox_id)
@@ -949,8 +962,44 @@ class TelegramAudioPreviewRuntime:
         from services.connectors.telegram.source_order import order_message_ids
 
         draft = await _storage_call(self.repository.get_draft, context_id, draft_id)
-        if (not isinstance(draft, Mapping) or draft.get("state") != "collecting"
-                or draft.get("audio_preview_version") != 1):
+        numbered_recovery = (
+            isinstance(draft, Mapping)
+            and isinstance(draft.get("numbered_retry_preview_requirement"), Mapping)
+            and draft["numbered_retry_preview_requirement"].get("context_id") == context_id
+            and draft["numbered_retry_preview_requirement"].get("draft_id") == draft_id
+            and draft["numbered_retry_preview_requirement"].get("manifest_digest")
+                == draft.get("manifest_digest")
+            and draft["numbered_retry_preview_requirement"].get("ordered_message_ids")
+                == draft.get("ordered_message_ids")
+            and draft["numbered_retry_preview_requirement"].get("state")
+                in {"awaiting_preview", "ready"}
+        )
+        if (not isinstance(draft, Mapping)
+                or (draft.get("state") != "collecting" and not numbered_recovery)
+                or (draft.get("audio_preview_version") != 1 and not numbered_recovery)):
+            return False
+        requirement = (draft.get("numbered_retry_preview_requirement")
+                       if numbered_recovery else None)
+        if isinstance(requirement, Mapping) and requirement.get("state") == "ready":
+            # Once the frozen composition has been published and the Save
+            # control issued, replay only that card's durable delivery. Reusing
+            # transcript upserts here could revise or invalidate immutable
+            # positive part receipts.
+            if (active_lease is not None
+                    and not await self._source_lease_is_current(
+                        active_lease, active_lease.lease.source_id,
+                    )):
+                return False
+            delivery = TelegramNotificationPublisher(
+                self.repository, self.telegram_client, clock=self.clock,
+            )
+            notification_id = await _storage_call(
+                self.repository.activate_numbered_retry_save_control,
+                context_id, draft_id, now=self.clock(),
+            )
+            if isinstance(notification_id, str):
+                disposition = await delivery.publish(notification_id)
+                return disposition != "delivered"
             return False
         groups, messages = await self._read_preview_snapshot(context_id, draft_id)
         ordered_ids = order_message_ids(
@@ -962,11 +1011,36 @@ class TelegramAudioPreviewRuntime:
             self.repository, self.telegram_client, clock=self.clock,
         )
         now = self.clock()
-        return await self._publish_receipt_groups(
+        blocked = await self._publish_receipt_groups(
             groups, context_id=context_id, draft_id=draft_id, ordered_ids=ordered_ids,
             by_id=by_id, position=position, delivery=delivery, now=now,
             active_lease=active_lease,
         )
+        if numbered_recovery:
+            # Old drafts may predate receipt-group transcript publication. The
+            # accepted numbered retry's frozen composition is authoritative for
+            # this one recovery pass, including already committed sibling text.
+            for source_id in ordered_ids:
+                source = by_id.get(source_id)
+                if (not isinstance(source, Mapping) or not _is_audio_source(source)
+                        or _is_terminal_preview_source(source)
+                        or source.get("transcription_state") != "completed"):
+                    continue
+                complete = await self._publish_source_transcript(
+                    source, context_id=context_id, draft_id=draft_id,
+                    source_id=source_id, position=position[source_id],
+                    delivery=delivery, now=now, active_lease=active_lease,
+                )
+                blocked = blocked or not complete
+            if not blocked:
+                notification_id = await _storage_call(
+                    self.repository.activate_numbered_retry_save_control,
+                    context_id, draft_id, now=self.clock(),
+                )
+                if isinstance(notification_id, str):
+                    disposition = await delivery.publish(notification_id)
+                    blocked = disposition != "delivered"
+        return blocked
 
     async def _read_preview_snapshot(
         self, context_id: str, draft_id: str,
@@ -1033,6 +1107,17 @@ class TelegramAudioPreviewRuntime:
             context_id, draft_id, source_id, epoch,
         )
         manifest = source.get("transcription_response_manifest")
+        if (not isinstance(manifest, Mapping)
+                and callable(getattr(self.repository, "ensure_numbered_retry_preview_manifest", None))):
+            manifest = await _storage_call(
+                self.repository.ensure_numbered_retry_preview_manifest,
+                context_id, draft_id, source_id, now=self.clock(),
+            )
+            if isinstance(manifest, Mapping):
+                source = next((row for row in await _storage_call(
+                    self.repository.list_messages, context_id, draft_id,
+                ) if row.get("message_id") == source_id), source)
+                epoch = source.get("input_epoch", epoch)
         if not isinstance(text, str) or not isinstance(manifest, Mapping):
             return False
         parts = split_transcript(text)

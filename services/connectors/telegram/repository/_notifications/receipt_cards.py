@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import secrets
 from typing import Any
 
@@ -17,6 +18,7 @@ from services.connectors.telegram.repository._common import (
     _identifier,
     _integer,
     _aware,
+    _numbered_retry_preview_binding_projection,
 )
 from services.connectors.telegram.repository._notifications.preview import (
     _read_audio_preview_readiness_in_transaction,
@@ -544,6 +546,198 @@ def _stage_current_receipt_card(
 
 class _NotificationReceiptCardMixin:
     """Own receipt cards operations for Telegram notifications."""
+
+    def activate_numbered_retry_save_control(
+        self, context_id: str, draft_id: str, *, now: datetime,
+    ) -> str | None:
+        """Issue a scoped Save control without changing chat focus."""
+        context_id = _identifier(context_id, "context_id")
+        draft_id = _identifier(draft_id, "draft_id")
+        now = _aware(now, "now")
+        context_ref = self.client.collection(SESSIONS).document(context_id)
+        draft_ref = context_ref.collection("drafts").document(draft_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> str | None:
+            context_snapshot = context_ref.get(transaction=transaction)
+            draft_snapshot = draft_ref.get(transaction=transaction)
+            if not context_snapshot.exists or not draft_snapshot.exists:
+                return None
+            context = context_snapshot.to_dict() or {}
+            draft = draft_snapshot.to_dict() or {}
+            binding = draft.get("numbered_retry_preview_requirement")
+            if (not isinstance(binding, dict)
+                    or binding.get("context_id") != context_id
+                    or binding.get("draft_id") != draft_id
+                    or binding.get("manifest_digest") != draft.get("manifest_digest")
+                    or binding.get("ordered_message_ids") != draft.get("ordered_message_ids")
+                    or binding.get("save_intent_id") != draft.get("immutable_save_intent_id")
+                    or binding.get("state") not in {"awaiting_preview", "ready"}
+                    or type(binding.get("owner_user_id")) is not int
+                    or binding["owner_user_id"] <= 0):
+                return None
+            readiness = _read_audio_preview_readiness_in_transaction(
+                self, transaction, context_id=context_id, draft_id=draft_id,
+                context=context, draft=draft, allow_numbered_recovery=True,
+            )
+            if not readiness.get("ready"):
+                return None
+            if binding.get("state") == "ready":
+                issued_notification_id = binding.get("save_notification_id")
+                issued_token = binding.get("save_control_token")
+                if isinstance(issued_notification_id, str) and isinstance(issued_token, str):
+                    issued_ref = self.client.collection(NOTIFICATIONS).document(
+                        issued_notification_id,
+                    )
+                    issued_snapshot = issued_ref.get(transaction=transaction)
+                    issued = (issued_snapshot.to_dict() or {}
+                              if issued_snapshot.exists else {})
+                    if (issued.get("context_id") == context_id
+                            and issued.get("draft_id") == draft_id
+                            and issued.get("numbered_retry_save_control") is True
+                            and issued.get("receipt_control_token") == issued_token
+                            and issued.get("state") in {"pending", "retry"}):
+                        # Reuse the durable control while the send/edit is
+                        # retryable. Do not invalidate its token on each retry.
+                        return issued_notification_id
+                    if (issued.get("context_id") == context_id
+                            and issued.get("draft_id") == draft_id
+                            and issued.get("receipt_control_token") == issued_token
+                            and issued.get("state") == "delivered"):
+                        return None
+            request = None
+            from services.connectors.telegram.repository._audio_recovery import (
+                AUDIO_RECOVERY_REQUESTS,
+            )
+            request_ids = binding.get("recovery_request_ids", ())
+            if not isinstance(request_ids, (list, tuple)):
+                request_ids = ()
+            if isinstance(binding.get("recovery_request_id"), str):
+                request_ids = (*request_ids, binding["recovery_request_id"])
+            for request_id in dict.fromkeys(request_ids):
+                if not isinstance(request_id, str):
+                    continue
+                request_ref = self.client.collection(AUDIO_RECOVERY_REQUESTS).document(request_id)
+                request_snapshot = request_ref.get(transaction=transaction)
+                candidate = request_snapshot.to_dict() or {} if request_snapshot.exists else {}
+                if (candidate.get("context_id") == context_id
+                        and candidate.get("draft_id") == draft_id
+                        and candidate.get("source_id") in binding["ordered_message_ids"]
+                        and candidate.get("kind") == "awaiting_resend"):
+                    request = candidate
+                    break
+            notification_id = request.get("notification_id") if isinstance(request, dict) else None
+            if isinstance(notification_id, str) and notification_id:
+                notification_ref = self.client.collection(NOTIFICATIONS).document(notification_id)
+                notification_snapshot = notification_ref.get(transaction=transaction)
+                notification = notification_snapshot.to_dict() or {} if notification_snapshot.exists else {}
+                recovery_prompt = True
+            else:
+                # Fully checkpointed legacy audio has no resend request. Give
+                # it a separate receipt card so transcript delivery proofs stay
+                # immutable and current.
+                retry_id = binding.get("retry_operation_id")
+                if not isinstance(retry_id, str) or not retry_id:
+                    return None
+                identity = hashlib.sha256(
+                    f"{context_id}\0{draft_id}\0{retry_id}\0{binding['manifest_digest']}".encode(
+                        "utf-8",
+                    )
+                ).hexdigest()
+                notification_id = "tgrecoverysave-" + identity
+                notification_ref = self.client.collection(NOTIFICATIONS).document(notification_id)
+                notification_snapshot = notification_ref.get(transaction=transaction)
+                new_save_card = not notification_snapshot.exists
+                notification = {}
+                recovery_prompt = False
+                if notification_snapshot.exists:
+                    notification = notification_snapshot.to_dict() or {}
+                else:
+                    body = (f"Dialog #{draft.get('dialog_number')}: Audio preview is complete. "
+                            f"{len(binding['ordered_message_ids'])} messages received. Press Save to continue.")
+                    notification = self.prepare_notification_in_transaction(
+                        notification_id, context_id=context_id, kind="receipt_card",
+                        body=body, now=now, context_data=context,
+                        dialog_number=draft.get("dialog_number"),
+                    )
+                    notification.update({
+                        "draft_id": draft_id,
+                        "numbered_retry_save_control": True,
+                    })
+            owner = binding["owner_user_id"]
+            if ((recovery_prompt and (notification_snapshot is None
+                                      or not notification_snapshot.exists))
+                    or notification.get("context_id") != context_id
+                    or notification.get("draft_id") != draft_id
+                    or (recovery_prompt and notification.get("audio_recovery_request_id")
+                        != request.get("request_id"))
+                    or notification.get("state") not in (
+                        {"delivered", "pending"} if recovery_prompt
+                        else ({"pending"} if new_save_card else {"delivered"})
+                    )
+                    or (recovery_prompt and notification.get("message_id") is None)):
+                return None
+            if (binding.get("state") == "ready"
+                    and (notification.get("receipt_control_token") == binding.get("save_control_token")
+                         or notification.get("save_operation_id") is not None)):
+                return None
+            old_token = notification.get("receipt_control_token")
+            old_ref = (context_ref.collection("receipt_controls").document(old_token)
+                       if isinstance(old_token, str) else None)
+            old_snapshot = old_ref.get(transaction=transaction) if old_ref is not None else None
+            old_control = old_snapshot.to_dict() or {} if old_snapshot is not None and old_snapshot.exists else {}
+            token = secrets.token_urlsafe(18)
+            revision = _integer(notification.get("revision", 1), "revision", minimum=1) + 1
+            body = (f"Dialog #{draft.get('dialog_number')}: Audio preview is complete. "
+                    f"{len(binding['ordered_message_ids'])} messages received. Press Save to continue."
+                    if recovery_prompt else notification.get("body"))
+            if not isinstance(body, str) or not body:
+                return None
+            notification.update({
+                "receipt_card": True,
+                "receipt_owner_user_id": owner,
+                "receipt_control_token": token,
+                "receipt_control_owner_user_id": owner,
+                "receipt_accepted_count": len(binding["ordered_message_ids"]),
+                "receipt_composition_sha256": readiness.get("composition_sha256"),
+                "numbered_retry_save_control": True,
+                "body": body,
+                "reply_markup": {"inline_keyboard": [[{
+                    "text": "Save", "callback_data": f"s:{token}",
+                }]]},
+                "revision": revision,
+                "desired_status_revision": revision,
+                "receipt_numbered_revision": revision,
+                "state": notification.get("state") if notification.get("in_flight_attempt_id") else "pending",
+                "delivered_at": None,
+                "updated_at": now,
+            })
+            binding.update({
+                "state": "ready",
+                "composition_sha256": readiness.get("composition_sha256"),
+                "save_notification_id": notification_id,
+                "save_control_token": token,
+                "save_control_revision": revision,
+            })
+            transaction.set(notification_ref, notification)
+            if old_ref is not None and old_control.get("state") == "active":
+                transaction.update(old_ref, {"state": "superseded", "superseded_at": now})
+            control_ref = context_ref.collection("receipt_controls").document(token)
+            transaction.set(control_ref, {
+                "token": token, "context_id": context_id,
+                "notification_id": notification_id, "draft_id": draft_id,
+                "dialog_number": draft.get("dialog_number"),
+                "owner_user_id": owner, "issued_revision": revision,
+                "issued_at": now, "state": "active", "action": "save",
+                "composition_sha256": readiness.get("composition_sha256"),
+                "numbered_retry_preview_binding": _numbered_retry_preview_binding_projection(
+                    binding,
+                ),
+            })
+            transaction.set(draft_ref, draft)
+            return notification_id
+
+        return _txn(self.client.transaction(max_attempts=5))
 
     def refresh_receipt_card(self, notification_id: str, *, now: datetime) -> tuple[str, ...] | None:
         """Close an expired group and refresh its result plus the latest eligible card."""

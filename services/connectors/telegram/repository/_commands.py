@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
@@ -36,6 +37,7 @@ from services.connectors.telegram.repository._common import (
     _receipt_result,
     _aware,
     _context_defaults,
+    _numbered_retry_preview_binding_projection,
     _read_routing_checkpoint_value,
     _routing_json_bytes,
     _routing_reference_data,
@@ -64,6 +66,7 @@ class _CommandSnapshot:
     pending_save_candidate_operation_id: str | None
     preview_ready: bool | None
     preview_composition_sha256: str | None
+    recovery_preview_binding: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -157,6 +160,57 @@ def _receipt_save_control_matches(
     control_token: str, notification_id: Any, user_id: int, message_id: int,
 ) -> bool:
     """Check persisted actor, card, revision, draft, and queue bindings."""
+    recovery = draft.get("numbered_retry_preview_requirement")
+    if row.get("numbered_retry_save_control") is True:
+        keyboard = (row.get("reply_markup") or {}).get("inline_keyboard")
+        button_bound = bool(
+            isinstance(keyboard, list) and len(keyboard) == 1
+            and isinstance(keyboard[0], list) and len(keyboard[0]) == 1
+            and isinstance(keyboard[0][0], Mapping)
+            and keyboard[0][0].get("text") == "Save"
+            and keyboard[0][0].get("callback_data") == f"s:{control_token}"
+        )
+        return bool(
+            context_exists and isinstance(recovery, Mapping)
+            and recovery.get("state") == "ready"
+            and recovery.get("context_id") == context_id
+            and recovery.get("draft_id") == draft.get("draft_id")
+            and recovery.get("manifest_digest") == draft.get("manifest_digest")
+            and recovery.get("ordered_message_ids") == draft.get("ordered_message_ids")
+            and recovery.get("save_intent_id") == draft.get("immutable_save_intent_id")
+            and recovery.get("composition_sha256") == control.get("composition_sha256")
+            and control.get("numbered_retry_preview_binding")
+                == _numbered_retry_preview_binding_projection(recovery)
+            and control.get("state") == "active"
+            and control.get("action") == "save"
+            and control.get("token") == control_token
+            and control.get("context_id") == context_id
+            and control.get("owner_user_id") == user_id
+            and control.get("notification_id") == notification_id
+            and control.get("draft_id") == draft.get("draft_id")
+            and control.get("dialog_number") == draft.get("dialog_number")
+            and row.get("receipt_control_token") == control_token
+            and button_bound
+            and row.get("receipt_control_owner_user_id") == user_id
+            and row.get("receipt_owner_user_id") == user_id
+            and row.get("revision") == control.get("issued_revision")
+            and row.get("message_id") == message_id
+            and row.get("receipt_composition_sha256") == control.get("composition_sha256")
+            and row.get("context_id") == context_id
+            and row.get("draft_id") == draft.get("draft_id")
+            and row.get("chat_id") == context.get("chat_id")
+            and row.get("thread_id") == context.get("thread_id")
+            and draft.get("state") in {
+                TelegramDraftState.PROCESSING.value,
+                TelegramDraftState.COLLECTING.value,
+            }
+            and draft.get("active_save_operation_id") == recovery.get("retry_operation_id")
+            and not context.get("reserved_operation_id")
+            and not context.get("active_operation_id")
+            and context.get("pending_save_operation_id") in (
+                None, recovery.get("save_intent_id"),
+            )
+        )
     return bool(
         context_exists and control.get("state") == "active"
         and control.get("token") == control_token
@@ -238,6 +292,8 @@ def _load_command_snapshot(
     repository: Any,
     context_id: str,
     context: Mapping[str, Any],
+    reply_to_message_id: int | None = None,
+    command: Any = None,
 ) -> _CommandSnapshot:
     """Read the collecting draft and immutable save cutoff before transaction writes."""
     draft_id = context.get("active_draft_id")
@@ -261,6 +317,153 @@ def _load_command_snapshot(
         ))
     preview_ready = None
     preview_composition_sha256 = None
+    recovery_preview_binding = None
+    # A reply to the delivered, scoped recovery request may target an older
+    # failed dialog while another collecting draft remains active. Resolve the
+    # exact bound draft from that bot-authored prompt; never infer from recency.
+    recovery_prompt = None
+    if reply_to_message_id is not None:
+        matches = list(client.collection(NOTIFICATIONS).where(
+            "context_id", "==", context_id,
+        ).where("message_id", "==", reply_to_message_id).limit(2).stream())
+        if len(matches) == 1:
+            exact_ref = client.collection(NOTIFICATIONS).document(matches[0].id)
+            exact_snapshot = exact_ref.get(transaction=transaction)
+            if exact_snapshot.exists:
+                recovery_prompt = exact_snapshot.to_dict() or {}
+    elif getattr(command, "kind", None) == "freeform":
+        match = re.fullmatch(r"(?i)save\s+dialog\s+#?([1-9][0-9]*)[.!]?", command.text.strip())
+        if match:
+            number = int(match.group(1))
+            dialog_snapshot = context_ref = client.collection(SESSIONS).document(
+                context_id,
+            ).collection("dialogs").document(str(number)).get(transaction=transaction)
+            dialog = dialog_snapshot.to_dict() or {} if dialog_snapshot.exists else {}
+            candidate_id = dialog.get("draft_id")
+            if dialog.get("dialog_number") == number and isinstance(candidate_id, str):
+                candidate_ref = _document_ref(
+                    client, f"{SESSIONS}/{context_id}/drafts/{candidate_id}",
+                )
+                candidate_snapshot = candidate_ref.get(transaction=transaction)
+                candidate = candidate_snapshot.to_dict() or {} if candidate_snapshot.exists else {}
+                requirement = candidate.get("numbered_retry_preview_requirement")
+                if isinstance(requirement, Mapping) and requirement.get("dialog_number") == number:
+                    # The explicit number binds the exact frozen draft even
+                    # before a recovery card has been delivered. Keep the
+                    # observed readiness false until its preview is complete.
+                    draft_id, draft_data = candidate_id, candidate
+                    message_ids = tuple(requirement.get("ordered_message_ids", ()))
+                    recovery_preview_binding = dict(requirement)
+                    from services.connectors.telegram.repository._notifications.preview import (
+                        _read_audio_preview_readiness_in_transaction,
+                    )
+                    preview = _read_audio_preview_readiness_in_transaction(
+                        repository, transaction, context_id=context_id,
+                        draft_id=candidate_id, context=context, draft=candidate,
+                        allow_numbered_recovery=True,
+                    )
+                    preview_ready = bool(preview.get("ready"))
+                    preview_composition_sha256 = preview.get("composition_sha256")
+                    from services.connectors.telegram.repository._audio_recovery import (
+                        AUDIO_RECOVERY_REQUESTS,
+                    )
+                    request_ids = requirement.get("recovery_request_ids", ())
+                    if not isinstance(request_ids, (list, tuple)):
+                        request_ids = ()
+                    if isinstance(requirement.get("recovery_request_id"), str):
+                        request_ids = (*request_ids, requirement["recovery_request_id"])
+                    for request_id in dict.fromkeys(request_ids):
+                        if not isinstance(request_id, str):
+                            continue
+                        request_snapshot = client.collection(AUDIO_RECOVERY_REQUESTS).document(
+                            request_id,
+                        ).get(transaction=transaction)
+                        request = request_snapshot.to_dict() or {} if request_snapshot.exists else {}
+                        if (request.get("context_id") == context_id
+                                and request.get("draft_id") == candidate_id
+                                and request.get("source_id") in requirement.get("ordered_message_ids", ())
+                                and request.get("kind") == "awaiting_resend"):
+                            notification_id = request.get("notification_id")
+                            if isinstance(notification_id, str):
+                                prompt_ref = client.collection(NOTIFICATIONS).document(notification_id)
+                                prompt_snapshot = prompt_ref.get(transaction=transaction)
+                                if prompt_snapshot.exists:
+                                    recovery_prompt = prompt_snapshot
+                            break
+                    if recovery_prompt is None:
+                        save_notification_id = requirement.get("save_notification_id")
+                        if isinstance(save_notification_id, str):
+                            prompt_ref = client.collection(NOTIFICATIONS).document(
+                                save_notification_id,
+                            )
+                            prompt_snapshot = prompt_ref.get(transaction=transaction)
+                            if prompt_snapshot.exists:
+                                recovery_prompt = prompt_snapshot
+    if recovery_prompt is not None:
+            prompt = (recovery_prompt.to_dict() or {}) if callable(
+                getattr(recovery_prompt, "to_dict", None),
+            ) else recovery_prompt
+            recovery_id = prompt.get("audio_recovery_request_id")
+            candidate_id = prompt.get("draft_id")
+            if (prompt.get("state") == "delivered"
+                    and type(prompt.get("chat_id")) is int
+                    and prompt.get("chat_id") == context.get("chat_id")
+                    and prompt.get("thread_id") == context.get("thread_id")
+                    and isinstance(candidate_id, str) and candidate_id):
+                draft_ref = _document_ref(
+                    client, f"{SESSIONS}/{context_id}/drafts/{candidate_id}",
+                )
+                candidate_snapshot = draft_ref.get(transaction=transaction)
+                candidate = candidate_snapshot.to_dict() or {} if candidate_snapshot.exists else {}
+                requirement = candidate.get("numbered_retry_preview_requirement")
+                if (isinstance(requirement, Mapping)
+                        and requirement.get("context_id") == context_id
+                        and requirement.get("draft_id") == candidate_id
+                        and requirement.get("dialog_number") == candidate.get("dialog_number")
+                        and requirement.get("save_intent_id") == candidate.get("immutable_save_intent_id")
+                        and requirement.get("manifest_digest") == candidate.get("manifest_digest")
+                        and requirement.get("ordered_message_ids") == candidate.get("ordered_message_ids")
+                        and requirement.get("state") in {"awaiting_preview", "ready"}):
+                    recovery_request_matches = False
+                    if (prompt.get("kind") == "error"
+                            and prompt.get("audio_recovery_kind") == "awaiting_resend"
+                            and isinstance(recovery_id, str) and recovery_id):
+                        from services.connectors.telegram.repository._audio_recovery import (
+                            AUDIO_RECOVERY_REQUESTS,
+                        )
+                        request_snapshot = client.collection(AUDIO_RECOVERY_REQUESTS).document(
+                            recovery_id,
+                        ).get(transaction=transaction)
+                        request = request_snapshot.to_dict() or {} if request_snapshot.exists else {}
+                        recovery_request_matches = bool(
+                            request.get("context_id") == context_id
+                            and request.get("draft_id") == candidate_id
+                            and request.get("kind") == "awaiting_resend"
+                            and request.get("state") in {
+                                "waiting", "awaiting_manual", "accepted", "completed", "superseded",
+                            }
+                            and request.get("source_id") in requirement.get("ordered_message_ids", ())
+                        )
+                    ready_save_card_matches = bool(
+                        prompt.get("numbered_retry_save_control") is True
+                        and prompt.get("receipt_card") is True
+                        and prompt.get("notification_id") == requirement.get("save_notification_id")
+                        and requirement.get("state") == "ready"
+                    )
+                    if (recovery_request_matches or ready_save_card_matches):
+                        draft_id, draft_data = candidate_id, candidate
+                        message_ids = tuple(requirement["ordered_message_ids"])
+                        recovery_preview_binding = dict(requirement)
+                        from services.connectors.telegram.repository._notifications.preview import (
+                            _read_audio_preview_readiness_in_transaction,
+                        )
+                        preview = _read_audio_preview_readiness_in_transaction(
+                            repository, transaction, context_id=context_id,
+                            draft_id=draft_id, context=context, draft=draft_data,
+                            allow_numbered_recovery=True,
+                        )
+                        preview_ready = bool(preview.get("ready"))
+                        preview_composition_sha256 = preview.get("composition_sha256")
     if draft_data.get("audio_preview_version") == 1:
         from services.connectors.telegram.repository._notifications.preview import (
             _read_audio_preview_readiness_in_transaction,
@@ -283,7 +486,15 @@ def _load_command_snapshot(
         )
         pending_save_snapshot = pending_save_ref.get(transaction=transaction)
         pending_save_data = pending_save_snapshot.to_dict() or {} if pending_save_snapshot.exists else {}
-        if pending_save_data.get("state") in {"pending", "running"}:
+        pending_draft_id = (pending_save_data.get("target_draft_id")
+                            or pending_save_data.get("draft_id"))
+        recovery_binding = draft_data.get("numbered_retry_preview_requirement")
+        stale_numbered_retry_hint = (
+            isinstance(recovery_binding, Mapping)
+            and pending_save_id == recovery_binding.get("save_intent_id")
+        )
+        if (pending_save_data.get("state") in {"pending", "running"}
+                and not stale_numbered_retry_hint):
             pending_save_candidate_operation_id = pending_save_id
     return _CommandSnapshot(
         draft_id=draft_id,
@@ -294,6 +505,7 @@ def _load_command_snapshot(
         pending_save_candidate_operation_id=pending_save_candidate_operation_id,
         preview_ready=preview_ready,
         preview_composition_sha256=preview_composition_sha256,
+        recovery_preview_binding=recovery_preview_binding,
     )
 
 
@@ -352,6 +564,10 @@ def _command_data(
             "observed_preview_ready": snapshot.preview_ready,
             "observed_preview_composition_sha256": snapshot.preview_composition_sha256,
         } if snapshot.preview_ready is not None else {}),
+        **({"numbered_retry_preview_binding": _numbered_retry_preview_binding_projection(
+            snapshot.recovery_preview_binding,
+        )}
+           if snapshot.recovery_preview_binding is not None else {}),
         "operation_id": operation_id,
         "created_at": now,
         **_command_link_metadata(snapshot),
@@ -386,6 +602,8 @@ def _load_command_acceptance_state(
         repository=repository,
         context_id=identity.context_id,
         context=context,
+        reply_to_message_id=reply_to_message_id,
+        command=command,
     )
     return _CommandAcceptanceState(
         context=context,
@@ -2334,13 +2552,15 @@ class _TelegramCommandMixin:
                      if draft_snapshot is not None and draft_snapshot.exists else {})
 
             preview_readiness = None
-            if draft.get("audio_preview_version") == 1:
+            numbered_recovery_save = row.get("numbered_retry_save_control") is True
+            if draft.get("audio_preview_version") == 1 or numbered_recovery_save:
                 from services.connectors.telegram.repository._notifications.preview import (
                     _read_audio_preview_readiness_in_transaction,
                 )
                 preview_readiness = _read_audio_preview_readiness_in_transaction(
                     self, transaction, context_id=context_id, draft_id=draft_id,
                     context=context, draft=draft,
+                    allow_numbered_recovery=numbered_recovery_save,
                 )
 
             eligible = _receipt_save_control_matches(
@@ -2349,7 +2569,7 @@ class _TelegramCommandMixin:
                 control_token=control_token, notification_id=notification_id,
                 user_id=user_id, message_id=message_id,
             )
-            if draft.get("audio_preview_version") == 1:
+            if draft.get("audio_preview_version") == 1 or numbered_recovery_save:
                 eligible = bool(
                     eligible and preview_readiness and preview_readiness.get("ready")
                     and control.get("composition_sha256")
@@ -2369,6 +2589,9 @@ class _TelegramCommandMixin:
                 "control_token": control_token, "draft_id": draft_id,
                 "dialog_number": row.get("dialog_number"), "card_message_id": message_id,
                 "card_revision": row.get("revision"), "user_id": user_id,
+                **({"numbered_retry_preview_binding": _numbered_retry_preview_binding_projection(
+                    draft.get("numbered_retry_preview_requirement") or {},
+                )} if numbered_recovery_save else {}),
             }
             command = TelegramCommand("save", "", action_metadata)
             identity = _prepare_command_identity(
@@ -2388,7 +2611,7 @@ class _TelegramCommandMixin:
                 chat_id=chat_id, user_id=user_id, thread_id=thread_id,
                 topic_name=context.get("topic_name"), command=command, now=now,
                 message_id=None, transport_timestamp=None,
-                reply_to_message_id=None,
+                reply_to_message_id=(message_id if numbered_recovery_save else None),
             )
             write_prepared_outbox_record(transaction, saving_outbox)
             next_revision = _integer(row.get("revision", 1), "revision", minimum=1) + 1

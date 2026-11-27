@@ -12,7 +12,9 @@ from typing import Any
 
 from core.operations.models import OperationState
 from services.connectors.telegram.repository import TelegramRepository
-from services.connectors.telegram.repository._common import _document_ref
+from services.connectors.telegram.repository._common import (
+    _document_ref, _numbered_retry_preview_binding_projection,
+)
 from services.connectors.telegram.runtime.ledger import FirestoreAgentLedger
 from services.connectors.telegram.runtime.save_fencing import (
     _GuardedGoogleProxy, _ParentBoundRetryGovernor, _RuntimeClock, _TelegramSaveRetryGovernor,
@@ -147,6 +149,15 @@ class TelegramSaveRuntime(_TelegramSharedSaveRuntime, _TelegramCommittedSaveRunt
                 or row.get("route_control", {}).get("kind") != "save"):
             return None
         draft_id = command.get("draft_id")
+        recovery = row.get("numbered_retry_preview_binding")
+        if isinstance(recovery, Mapping):
+            if (recovery.get("context_id") != context_id
+                    or recovery.get("draft_id") != draft_id
+                    or recovery.get("save_intent_id") != row.get("save_intent_id")
+                    or command.get("numbered_retry_preview_binding")
+                        != _numbered_retry_preview_binding_projection(recovery)):
+                return None
+            return (draft_id, row["save_intent_id"])
         return (draft_id, operation_id) if isinstance(draft_id, str) and draft_id else None
 
     def _load_saved_request(self, context_id: str, intent_id: str, lease: Any,

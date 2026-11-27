@@ -11,7 +11,9 @@ from google.cloud import firestore
 from core.integrations.firestore.operation_queue import validate_context_queue_lease
 from core.integrations.firestore.input_parts import MAX_PART_BYTES
 from services.connectors.telegram.repository import SESSIONS
-from services.connectors.telegram.repository._common import _document_ref
+from services.connectors.telegram.repository._common import (
+    _document_ref, _numbered_retry_preview_binding_projection,
+)
 from services.connectors.telegram.source_order import order_messages
 from services.connectors.telegram.preprocessing import is_audio_source
 
@@ -158,7 +160,19 @@ class FirestoreTelegramSaveRepository:
             return None
         # Ordinary v1 saves use the exact transcript already committed for preview.
         # Numbered recovery keeps its separate eligibility/reconciliation path.
-        preview_save_enabled = (
+        recovery_binding = draft.get("numbered_retry_preview_requirement")
+        recovery_preview_save_enabled = bool(
+            isinstance(recovery_binding, Mapping)
+            and recovery_binding.get("context_id") == self.context_id
+            and recovery_binding.get("draft_id") == draft_id
+            and recovery_binding.get("manifest_digest") == draft.get("manifest_digest")
+            and recovery_binding.get("ordered_message_ids") == ids
+            and recovery_binding.get("save_intent_id") == immutable_intent_id
+            and recovery_binding.get("state") == "ready"
+            and command.get("numbered_retry_preview_binding")
+                == _numbered_retry_preview_binding_projection(recovery_binding)
+        )
+        preview_save_enabled = recovery_preview_save_enabled or (
             type(draft.get("audio_preview_version")) is int
             and draft.get("audio_preview_version") == 1
             and not is_retry

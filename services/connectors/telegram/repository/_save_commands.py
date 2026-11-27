@@ -22,6 +22,7 @@ from services.connectors.telegram.repository._common import (
     _document_ref,
     _identifier,
     _integer,
+    _numbered_retry_preview_binding_projection,
 )
 
 
@@ -187,7 +188,19 @@ def _load_seal_state(
         return None
     receipt_card_ref = receipt_control_ref = None
     receipt_card = receipt_control = None
+    action_metadata = command.get("action_metadata")
+    recovery_control = (
+        action_metadata.get("numbered_retry_preview_binding")
+        if isinstance(action_metadata, Mapping) else None
+    )
     latest_id = context.get("latest_receipt_notification_id")
+    if isinstance(recovery_control, Mapping):
+        candidate_notification_id = action_metadata.get("notification_id")
+        if (recovery_control == _numbered_retry_preview_binding_projection(
+                draft.get("numbered_retry_preview_requirement") or {},
+            )
+                and isinstance(candidate_notification_id, str)):
+            latest_id = candidate_notification_id
     if isinstance(latest_id, str):
         receipt_card_ref = client.collection("notification_outbox").document(latest_id)
         card_snapshot = receipt_card_ref.get(transaction=transaction)
@@ -239,13 +252,20 @@ def _matching_seal(state: _SaveConfirmationState, operation_id: str) -> bool:
         and manifest is not None
         and manifest.get("manifest_digest") == draft.get("manifest_digest")
     )
+    recovery = draft.get("numbered_retry_preview_requirement")
+    intent_matches = (
+        draft.get("immutable_save_intent_id") == operation_id
+        or (isinstance(recovery, Mapping)
+            and recovery.get("save_intent_id") == draft.get("immutable_save_intent_id")
+            and state.operation.get("save_intent_id") == recovery.get("save_intent_id"))
+    )
     return (
         draft.get("state") == TelegramDraftState.PROCESSING.value
         and same_composition
         and exact_frozen_manifest
         and draft.get("manifest_ref") == state.manifest_path
         and draft.get("active_save_operation_id") == operation_id
-        and draft.get("immutable_save_intent_id") == operation_id
+        and intent_matches
         and manifest is not None
         and manifest.get("draft_id") == state.draft_id
         and manifest.get("save_operation_id") == operation_id
@@ -323,6 +343,59 @@ def _receipt_save_binding_matches(
     )
 
 
+def _numbered_retry_receipt_save_binding_matches(
+    state: _SaveConfirmationState, operation_id: str,
+    *, action: Mapping[str, Any], control: Mapping[str, Any],
+    composition_sha256: str,
+) -> bool:
+    """Verify a recovered-draft Save control that does not own chat-wide focus."""
+    binding = state.draft.get("numbered_retry_preview_requirement")
+    card = state.receipt_card
+    return bool(
+        isinstance(binding, Mapping) and card is not None
+        and binding.get("state") == "ready"
+        and binding.get("context_id") == state.command.get("context_id")
+        and binding.get("draft_id") == state.draft_id
+        and binding.get("manifest_digest") == state.draft.get("manifest_digest")
+        and binding.get("ordered_message_ids") == state.draft.get("ordered_message_ids")
+        and binding.get("save_intent_id") == state.draft.get("immutable_save_intent_id")
+        and binding.get("composition_sha256") == composition_sha256
+        and state.command.get("numbered_retry_preview_binding")
+            == _numbered_retry_preview_binding_projection(binding)
+        and state.operation.get("typed_action") == action
+        and action.get("action") == "receipt_save"
+        and action.get("notification_id") == card.get("notification_id")
+        and action.get("draft_id") == state.draft_id
+        and action.get("dialog_number") == state.draft.get("dialog_number")
+        and action.get("user_id") == state.command.get("user_id")
+        and action.get("user_id") == card.get("receipt_owner_user_id")
+        and action.get("card_message_id") == card.get("message_id")
+        and card.get("revision") == action.get("card_revision", 0) + 1
+        and card.get("numbered_retry_save_control") is True
+        and card.get("receipt_card") is True
+        and card.get("context_id") == state.command.get("context_id")
+        and card.get("draft_id") == state.draft_id
+        and card.get("chat_id") == state.context.get("chat_id")
+        and card.get("thread_id") == state.context.get("thread_id")
+        and card.get("receipt_composition_sha256") == composition_sha256
+        and card.get("receipt_control_token") is None
+        and card.get("save_operation_id") == operation_id
+        and action.get("card_revision") == control.get("issued_revision")
+        and control.get("state") == "consumed"
+        and control.get("action") == "save"
+        and control.get("token") == action.get("control_token")
+        and control.get("context_id") == state.command.get("context_id")
+        and control.get("notification_id") == card.get("notification_id")
+        and control.get("draft_id") == state.draft_id
+        and control.get("dialog_number") == state.draft.get("dialog_number")
+        and control.get("owner_user_id") == action.get("user_id")
+        and control.get("composition_sha256") == composition_sha256
+        and control.get("numbered_retry_preview_binding")
+            == _numbered_retry_preview_binding_projection(binding)
+        and control.get("operation_id") == operation_id
+    )
+
+
 def _versioned_preview_save_matches(
     state: _SaveConfirmationState,
     *,
@@ -333,12 +406,31 @@ def _versioned_preview_save_matches(
 ) -> bool:
     """Validate current preview readiness and any native Save receipt at first seal."""
     command = state.command
+    numbered_recovery = state.draft.get("numbered_retry_preview_requirement")
+    recovery_enabled = bool(
+        isinstance(numbered_recovery, Mapping)
+        and numbered_recovery.get("context_id") == context_id
+        and numbered_recovery.get("draft_id") == state.draft_id
+        and numbered_recovery.get("dialog_number") == state.draft.get("dialog_number")
+        and numbered_recovery.get("manifest_digest") == state.draft.get("manifest_digest")
+        and numbered_recovery.get("ordered_message_ids") == state.draft.get("ordered_message_ids")
+        and numbered_recovery.get("save_intent_id") == state.draft.get("immutable_save_intent_id")
+        and numbered_recovery.get("state") in {"awaiting_preview", "ready"}
+        and state.draft.get("state") in {"collecting", "processing"}
+        and state.draft.get("active_save_operation_id")
+            == numbered_recovery.get("retry_operation_id")
+        and command.get("numbered_retry_preview_binding")
+            == _numbered_retry_preview_binding_projection(numbered_recovery)
+        and command.get("cutoff_message_ids") == numbered_recovery.get("ordered_message_ids")
+    )
     if (
-        state.draft.get("audio_preview_version") != 1
+        (state.draft.get("audio_preview_version") != 1 and not recovery_enabled)
         or command.get("observed_preview_ready") is not True
         or not isinstance(command.get("observed_preview_composition_sha256"), str)
-        or state.context.get("active_draft_id") != state.draft_id
-        or state.context.get("draft_status") != TelegramDraftState.COLLECTING.value
+        or (not recovery_enabled and (
+            state.context.get("active_draft_id") != state.draft_id
+            or state.context.get("draft_status") != TelegramDraftState.COLLECTING.value
+        ))
     ):
         return False
 
@@ -349,6 +441,7 @@ def _versioned_preview_save_matches(
     preview = _read_audio_preview_readiness_in_transaction(
         repository, transaction, context_id=context_id, draft_id=state.draft_id,
         context=state.context, draft=state.draft,
+        allow_numbered_recovery=recovery_enabled,
     )
     observed_composition = command.get("observed_preview_composition_sha256")
     if (
@@ -359,6 +452,22 @@ def _versioned_preview_save_matches(
 
     action = command.get("action_metadata")
     typed_action = state.operation.get("typed_action")
+    if recovery_enabled and command.get("kind") == "save":
+        if (not isinstance(action, Mapping) or not isinstance(typed_action, Mapping)
+                or dict(action) != dict(typed_action)
+                or action.get("numbered_retry_preview_binding")
+                    != _numbered_retry_preview_binding_projection(numbered_recovery)):
+            return False
+        token = action.get("control_token")
+        if not isinstance(token, str) or not token:
+            return False
+        control_ref = state.context_ref.collection("receipt_controls").document(token)
+        control_snapshot = control_ref.get(transaction=transaction)
+        control = control_snapshot.to_dict() or {} if control_snapshot.exists else {}
+        return _numbered_retry_receipt_save_binding_matches(
+            state, operation_id, action=action, control=control,
+            composition_sha256=observed_composition,
+        )
     if command.get("kind") == "save":
         if (
             not isinstance(action, Mapping)
@@ -408,13 +517,23 @@ def _persist_confirmation(
         return True
 
     if (
-        state.draft.get("state") != TelegramDraftState.COLLECTING.value
+        (state.draft.get("state") != TelegramDraftState.COLLECTING.value
+         and not isinstance(state.draft.get("numbered_retry_preview_requirement"), Mapping))
         or not _captured_membership_matches(state)
         or state.manifest is not None
-        or state.draft.get("manifest_ref") is not None
-        or state.draft.get("manifest_digest") is not None
-        or state.draft.get("active_save_operation_id") is not None
-        or state.draft.get("immutable_save_intent_id") is not None
+        or (not isinstance(state.draft.get("numbered_retry_preview_requirement"), Mapping)
+            and (state.draft.get("manifest_ref") is not None
+                 or state.draft.get("manifest_digest") is not None
+                 or state.draft.get("active_save_operation_id") is not None
+                 or state.draft.get("immutable_save_intent_id") is not None))
+    ):
+        return False
+
+    recovery_binding = state.draft.get("numbered_retry_preview_requirement")
+    numbered_recovery = isinstance(recovery_binding, Mapping)
+    if numbered_recovery and not _versioned_preview_save_matches(
+        state, repository=repository, transaction=transaction,
+        context_id=context_id, operation_id=operation_id,
     ):
         return False
 
@@ -422,7 +541,7 @@ def _persist_confirmation(
         "observed_preview_ready" in state.command
         or "observed_preview_composition_sha256" in state.command
     )
-    if (state.draft.get("audio_preview_version") == 1 or observed_preview) and not (
+    if (state.draft.get("audio_preview_version") == 1 or observed_preview) and not numbered_recovery and not (
         _versioned_preview_save_matches(
             state, repository=repository, transaction=transaction,
             context_id=context_id, operation_id=operation_id,
@@ -444,6 +563,9 @@ def _persist_confirmation(
         "save_operation_id": operation_id,
         "route_result": route,
     })
+    original_intent_id = (
+        recovery_binding.get("save_intent_id") if numbered_recovery else operation_id
+    )
     state.draft.update({
         "state": TelegramDraftState.PROCESSING.value,
         "ordered_message_ids": state.message_ids,
@@ -451,11 +573,14 @@ def _persist_confirmation(
         "manifest_ref": state.manifest_path,
         "manifest_digest": state.manifest_digest,
         "active_save_operation_id": operation_id,
-        "immutable_save_intent_id": operation_id,
+        "immutable_save_intent_id": original_intent_id,
     })
     if state.context.get("active_draft_id") == state.draft_id:
         state.context.update({"active_draft_id": None, "draft_status": None})
     state.context["pending_save_operation_id"] = operation_id
+    if numbered_recovery:
+        state.operation["save_intent_id"] = original_intent_id
+        state.operation["numbered_retry_preview_binding"] = dict(recovery_binding)
     if state.receipt_card is not None and state.receipt_card_ref is not None:
         card = state.receipt_card
         state.operation["receipt_card_notification_id"] = card["notification_id"]

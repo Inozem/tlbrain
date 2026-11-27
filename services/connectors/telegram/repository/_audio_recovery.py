@@ -56,6 +56,37 @@ def _source_time(source: Mapping[str, Any]) -> str:
         return "unknown time"
 
 
+def _numbered_retry_binding_is_current(
+    draft: Mapping[str, Any], *, context_id: str, draft_id: str,
+) -> bool:
+    binding = draft.get("numbered_retry_preview_requirement")
+    return bool(
+        isinstance(binding, Mapping)
+        and binding.get("context_id") == context_id
+        and binding.get("draft_id") == draft_id
+        and binding.get("manifest_digest") == draft.get("manifest_digest")
+        and binding.get("ordered_message_ids") == draft.get("ordered_message_ids")
+        and binding.get("save_intent_id") == draft.get("immutable_save_intent_id")
+        and binding.get("retry_operation_id") == draft.get("active_save_operation_id")
+        and binding.get("state") in {"awaiting_preview", "ready"}
+    )
+
+
+def _numbered_retry_absence_projection(source: Mapping[str, Any]) -> dict[str, Any]:
+    """Treat a known legacy empty sentinel as absent without mutating source data."""
+    projection = dict(source)
+    epoch = projection.get("input_epoch", 1)
+    if type(epoch) is not int or epoch < 1:
+        epoch = 1
+    if projection.get("input_epoch") is None:
+        projection["input_epoch"] = epoch
+    if (projection.get("transcription_text") == ""
+            and projection.get("transcription_ref") is None
+            and projection.get("transcription_state") in {None, "pending", "failed"}):
+        projection["transcription_text"] = None
+    return projection
+
+
 def _lease_deadlines(data: Mapping[str, Any]) -> tuple[datetime, datetime] | None:
     expiry, rpc_deadline = data.get("lease_expires_at"), data.get("rpc_deadline_at")
     if not isinstance(expiry, datetime) or not isinstance(rpc_deadline, datetime):
@@ -250,6 +281,17 @@ class _TelegramAudioRecoveryMixin:
             )
             binding = request.get("source_binding")
             binding = binding if isinstance(binding, Mapping) else {}
+            numbered_retry = draft.get("numbered_retry_preview_requirement")
+            numbered_retry = (numbered_retry if isinstance(numbered_retry, Mapping)
+                              and numbered_retry.get("context_id") == context_id
+                              and numbered_retry.get("draft_id") == draft_id
+                              and numbered_retry.get("dialog_number") == draft.get("dialog_number")
+                              and numbered_retry.get("ordered_message_ids") == draft.get("ordered_message_ids")
+                              and numbered_retry.get("manifest_digest") == draft.get("manifest_digest")
+                              and numbered_retry.get("save_intent_id") == draft.get("immutable_save_intent_id")
+                              and numbered_retry.get("retry_operation_id") == draft.get("active_save_operation_id")
+                              and numbered_retry.get("state") in {"awaiting_preview", "ready"}
+                              else None)
             valid_binding = (
                 request.get("request_id") == request_id
                 and request.get("context_id") == context_id
@@ -274,9 +316,16 @@ class _TelegramAudioRecoveryMixin:
                 and binding.get("owner_user_id") == user_id
                 and draft.get("draft_id") == draft_id
                 and draft.get("state") == "collecting"
-                and draft.get("audio_preview_version") == 1
+                and (draft.get("audio_preview_version") == 1 or (
+                    numbered_retry is not None
+                    and numbered_retry.get("owner_user_id") == user_id
+                    and source_id in numbered_retry.get("ordered_message_ids", ())
+                ))
                 and source.get("message_id") == source_id
-                and source.get("intake_user_id") == user_id
+                and (source.get("intake_user_id") == user_id or (
+                    numbered_retry is not None
+                    and numbered_retry.get("owner_user_id") == user_id
+                ))
                 and source_id in draft.get("ordered_message_ids", ())
             )
             if not valid_binding:
@@ -300,12 +349,18 @@ class _TelegramAudioRecoveryMixin:
             current_epoch = request.get("accepted_epoch")
             if type(current_epoch) is not int or current_epoch < 1:
                 current_epoch = request.get("input_epoch")
+            checkpoint_source = (
+                _numbered_retry_absence_projection(source)
+                if numbered_retry is not None else dict(source)
+            )
             if (type(current_epoch) is not int or current_epoch < 1
                     or source.get("input_epoch") != current_epoch
                     or source.get("audio_recovery_request_id") != request_id
-                    or source.get("transcription_text") is not None
+                    or (source.get("transcription_text") not in (None, "")
+                        and not (numbered_retry is not None
+                                 and source.get("transcription_state") == "failed"))
                     or _text_checkpoint_state(
-                        self.client, transaction, source, context_id=context_id,
+                        self.client, transaction, checkpoint_source, context_id=context_id,
                         draft_id=draft_id, source_id=source_id, input_epoch=current_epoch,
                     ) != "absent"):
                 return {"matched": True, "accepted": False}
@@ -327,8 +382,10 @@ class _TelegramAudioRecoveryMixin:
 
             known_file_unique_id = (
                 source.get("latest_input_file_unique_id") or source.get("audio_file_unique_id")
+                or (source.get("file_unique_id") if numbered_retry is not None else None)
             )
-            known_file_id = source.get("latest_input_file_id") or source.get("audio_file_id")
+            known_file_id = (source.get("latest_input_file_id") or source.get("audio_file_id")
+                             or (source.get("file_id") if numbered_retry is not None else None))
             correction_requested = (
                 request.get("manual_reason") == "known_invalid"
                 and request.get("forward_stage") == "known_invalid"
@@ -427,6 +484,18 @@ class _TelegramAudioRecoveryMixin:
             binding = request.get("source_binding")
             binding = binding if isinstance(binding, Mapping) else {}
             kind = request.get("kind")
+            numbered_retry = draft.get("numbered_retry_preview_requirement")
+            numbered_retry = (numbered_retry if isinstance(numbered_retry, Mapping)
+                              and numbered_retry.get("context_id") == context_id
+                              and numbered_retry.get("draft_id") == draft_id
+                              and numbered_retry.get("dialog_number") == draft.get("dialog_number")
+                              and numbered_retry.get("manifest_digest") == draft.get("manifest_digest")
+                              and numbered_retry.get("ordered_message_ids") == draft.get("ordered_message_ids")
+                              and numbered_retry.get("save_intent_id") == draft.get("immutable_save_intent_id")
+                              and numbered_retry.get("retry_operation_id") == draft.get("active_save_operation_id")
+                              and numbered_retry.get("state") in {"awaiting_preview", "ready"}
+                              and numbered_retry.get("owner_user_id") == user_id
+                              else None)
             expected_button = "Resend audio" if kind == "awaiting_resend" else "Retry transcription"
             valid_markup = _recovery_callback_button(markup, control_token, expected_button)
             confirmed_id = notification.get("message_id")
@@ -469,7 +538,8 @@ class _TelegramAudioRecoveryMixin:
                     and draft.get("draft_id") == draft_id
                     and draft.get("state") == "collecting"
                     and source.get("message_id") == source_id
-                    and source.get("intake_user_id") == user_id):
+                    and (source.get("intake_user_id") == user_id
+                         or numbered_retry is not None)):
                 stage = request.get("forward_stage")
                 if (stage in {"reserved", "dispatched"}
                         and source.get("input_epoch") != (
@@ -513,7 +583,8 @@ class _TelegramAudioRecoveryMixin:
                     or (not sent and not proof)
                     or (sent and confirmed_id != message_id)
                     or (proof and markup.get("_message_id") != message_id)
-                    or source.get("intake_user_id") != user_id):
+                    or (source.get("intake_user_id") != user_id
+                        and numbered_retry is None)):
                 return {"accepted": False}
             if type(confirmed_id) is int and confirmed_id != message_id:
                 return {"accepted": False}
@@ -892,9 +963,25 @@ class _TelegramAudioRecoveryMixin:
             if not draft_snap.exists or not source_snap.exists:
                 return {"status": "stale"}
             draft, source = draft_snap.to_dict() or {}, source_snap.to_dict() or {}
+            numbered_retry = _numbered_retry_binding_is_current(
+                draft, context_id=context_id, draft_id=draft_id,
+            )
+            numbered_binding = draft.get("numbered_retry_preview_requirement")
+            numbered_request_bound = bool(
+                numbered_retry and isinstance(numbered_binding, Mapping)
+                and (request_id in numbered_binding.get("recovery_request_ids", ())
+                     or request_id == numbered_binding.get("recovery_request_id"))
+            )
+            checkpoint_source = (
+                _numbered_retry_absence_projection(source)
+                if numbered_request_bound else source
+            )
             if (request.get("state") != "forwarding"
-                    or draft.get("draft_id") != draft_id or draft.get("state") != "collecting"
-                    or draft.get("audio_preview_version") != 1
+                    or draft.get("draft_id") != draft_id
+                    or (draft.get("state") != "collecting" and not numbered_request_bound)
+                    or (draft.get("audio_preview_version") != 1 and not numbered_request_bound)
+                    or (numbered_request_bound and numbered_binding.get("owner_user_id")
+                        != request.get("source_binding", {}).get("owner_user_id"))
                     or source.get("message_id") != source_id
                     or source.get("input_epoch") != active_epoch
                     or (request.get("local_input_reuse_abandoned") is True
@@ -906,7 +993,7 @@ class _TelegramAudioRecoveryMixin:
                         and request.get("local_input_reuse_abandoned") is not True
                         and source.get("transcription_state") != "failed")
                     or _text_checkpoint_state(
-                        self.client, transaction, source, context_id=context_id,
+                        self.client, transaction, checkpoint_source, context_id=context_id,
                         draft_id=draft_id, source_id=source_id, input_epoch=active_epoch,
                     ) != "absent"):
                 return {"status": "stale"}
@@ -972,6 +1059,15 @@ class _TelegramAudioRecoveryMixin:
                 return {"status": "stale"}
             request_row = request_snap.to_dict() or {}
             draft, source = draft_snap.to_dict() or {}, source_snap.to_dict() or {}
+            numbered_retry = _numbered_retry_binding_is_current(
+                draft, context_id=context_id, draft_id=draft_id,
+            )
+            numbered_binding = draft.get("numbered_retry_preview_requirement")
+            numbered_request_bound = bool(
+                numbered_retry and isinstance(numbered_binding, Mapping)
+                and (request_id in numbered_binding.get("recovery_request_ids", ())
+                     or request_id == numbered_binding.get("recovery_request_id"))
+            )
             stage = request_row.get("forward_stage")
             active_epoch = (request_row.get("accepted_epoch")
                             if request_row.get("local_input_reuse_abandoned") is True
@@ -994,7 +1090,12 @@ class _TelegramAudioRecoveryMixin:
                         "manual_notification_outbox_id": request_row.get(
                             "manual_notification_outbox_id",
                         )}
-            if (draft.get("draft_id") != draft_id or draft.get("state") != "collecting"
+            checkpoint_source = (
+                _numbered_retry_absence_projection(source)
+                if numbered_request_bound else source
+            )
+            if (draft.get("draft_id") != draft_id
+                    or (draft.get("state") != "collecting" and not numbered_request_bound)
                     or source.get("message_id") != source_id
                     or source.get("input_epoch") != active_epoch
                     or source_id not in draft.get("ordered_message_ids", ())
@@ -1004,7 +1105,7 @@ class _TelegramAudioRecoveryMixin:
                         and request_row.get("local_input_reuse_abandoned") is not True
                         and source.get("transcription_state") != "failed")
                     or _text_checkpoint_state(
-                        self.client, transaction, source, context_id=context_id,
+                        self.client, transaction, checkpoint_source, context_id=context_id,
                         draft_id=draft_id, source_id=source_id, input_epoch=active_epoch,
                     ) != "absent"):
                 return {"status": "stale"}
@@ -1448,6 +1549,107 @@ class _TelegramAudioRecoveryMixin:
             return request_id
         return _txn(self.client.transaction(max_attempts=5))
 
+    def ensure_numbered_retry_resend_request(
+        self, context_id: str, draft_id: str, source_id: int, *, owner_user_id: int,
+        now: datetime,
+    ) -> str | None:
+        """Ask the accepted retry actor to resend a failed legacy audio input."""
+        context_id = _identifier(context_id, "context_id")
+        draft_id = _identifier(draft_id, "draft_id")
+        source_id = _integer(source_id, "source_id", minimum=1)
+        owner_user_id = _integer(owner_user_id, "owner_user_id", minimum=1)
+        now = _aware(now, "now")
+        draft_ref, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> str | None:
+            draft_snap = draft_ref.get(transaction=transaction)
+            source_snap = source_ref.get(transaction=transaction)
+            if not draft_snap.exists or not source_snap.exists:
+                return None
+            draft, source = draft_snap.to_dict() or {}, source_snap.to_dict() or {}
+            requirement = draft.get("numbered_retry_preview_requirement")
+            if (not isinstance(requirement, Mapping)
+                    or requirement.get("context_id") != context_id
+                    or requirement.get("draft_id") != draft_id
+                    or requirement.get("dialog_number") != draft.get("dialog_number")
+                    or requirement.get("ordered_message_ids") != draft.get("ordered_message_ids")
+                    or requirement.get("manifest_digest") != draft.get("manifest_digest")
+                    or requirement.get("save_intent_id") != draft.get("immutable_save_intent_id")
+                    or requirement.get("retry_operation_id") != draft.get("active_save_operation_id")
+                    or requirement.get("owner_user_id") != owner_user_id
+                    or requirement.get("state") not in {"awaiting_preview", "ready"}
+                    or draft.get("state") not in {"processing", "collecting"}
+                    or source.get("message_id") != source_id
+                    or source_id not in requirement.get("ordered_message_ids", ())
+                    or source.get("transcription_state") not in {None, "pending", "failed"}
+                    or not (
+                        (isinstance(source.get("audio_mime_type") or source.get("mime_type"), str)
+                         and (source.get("audio_mime_type") or source.get("mime_type")).lower().startswith("audio/"))
+                        or any(isinstance(source.get(key), str) and source.get(key)
+                               for key in ("audio_file_id", "file_id", "file_unique_id",
+                                           "audio_file_unique_id"))
+                    )):
+                return None
+            epoch = source.get("input_epoch", 1)
+            if epoch is None:
+                epoch = 1
+            if type(epoch) is not int or epoch < 1:
+                return None
+            processing = _processing(source)
+            expires_at = processing.get("expires_at")
+            processing_owner = processing.get("owner")
+            if source.get("transcription_state") != "failed" and processing_owner is not None:
+                if not isinstance(expires_at, datetime) or expires_at > now:
+                    return None
+            if (source.get("transcription_state") != "failed"
+                    and (source.get("audio_input_state") in {"awaiting_resend", "transcribed"}
+                         or processing.get("stage") in {"awaiting_resend", "transcribed"})):
+                return None
+            # Verify only the absence projection; retain the legacy empty
+            # sentinel until an accepted carrier replaces the source input.
+            checkpoint_source = _numbered_retry_absence_projection(source)
+            if _text_checkpoint_state(
+                self.client, transaction, checkpoint_source,
+                context_id=context_id, draft_id=draft_id, source_id=source_id,
+                input_epoch=epoch,
+            ) != "absent":
+                return None
+            # Legacy receipts can predate source epochs. Establish epoch 1 for
+            # this bounded recovery request without changing the audio preview
+            # version or replacing the original source identity.
+            source["input_epoch"] = epoch
+            processing.update({"stage": "awaiting_resend", "owner": None,
+                               "expires_at": None, "rpc_deadline_at": None,
+                               "lease_check_outbox_id": None, "active_attempt_id": None})
+            source.update({"audio_processing": processing,
+                           "audio_input_state": "awaiting_resend"})
+            request_id = _stable_id(
+                "tgaudiorecovery-", context_id, draft_id, source_id, epoch,
+                "numbered_retry_resend",
+            )
+            request_data = self._prepare_request_in_transaction(
+                transaction, request_id=request_id, kind="awaiting_resend",
+                context_id=context_id, draft_id=draft_id, source_id=source_id,
+                epoch=epoch, draft=draft, source=source, now=now,
+            )
+            source["audio_recovery_request_id"] = request_id
+            transaction.set(source_ref, source)
+            request_ids = list(requirement.get("recovery_request_ids", ()))
+            if request_id not in request_ids:
+                request_ids.append(request_id)
+            requirement["recovery_request_ids"] = request_ids
+            requirement["recovery_request_id"] = request_id
+            if isinstance(request_data.get("notification_id"), str):
+                requirement["recovery_notification_id"] = request_data["notification_id"]
+            draft["numbered_retry_preview_requirement"] = dict(requirement)
+            draft["state"] = "collecting"
+            draft["updated_at"] = now
+            transaction.set(draft_ref, draft)
+            return request_id
+
+        return _txn(self.client.transaction(max_attempts=5))
+
     def _prepare_request_in_transaction(
         self, transaction: Any, *, request_id: str, kind: str, context_id: str,
         draft_id: str, source_id: int, epoch: int, draft: Mapping[str, Any],
@@ -1492,7 +1694,11 @@ class _TelegramAudioRecoveryMixin:
             "original_time": original_date, "position": position,
             "position_count": count, "chat_id": context.get("chat_id"),
             "thread_id": thread_id, "reply_to_message_id": source_id,
-            "owner_user_id": source.get("intake_user_id"),
+            "owner_user_id": (
+                source.get("intake_user_id")
+                if type(source.get("intake_user_id")) is int
+                else (draft.get("numbered_retry_preview_requirement") or {}).get("owner_user_id")
+            ),
         }
         token = _request_token()
         notification_id = _stable_id("tgaudiorecoverymsg-", request_id)

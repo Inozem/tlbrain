@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import zlib
+from types import SimpleNamespace
 
 
 MIB = 1024 * 1024
@@ -381,5 +382,5 @@ def queue_transcription(gemini_fake, language: str) -> str:
         text = TRANSCRIPTIONS[language]
     except KeyError as exc:
         raise ValueError(f"unknown synthetic transcription: {language}") from exc
-    gemini_fake.queue("generate_content", response={"text": text})
+    gemini_fake.queue("generate_content", response=SimpleNamespace(text=text))
     return text

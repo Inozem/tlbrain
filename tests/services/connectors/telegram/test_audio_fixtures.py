@@ -75,7 +75,7 @@ def test_boundary_samples_and_sdk_transcripts_are_fixed_and_synthetic():
             response = client.models.generate_content(
                 model="gemini-3.5-transcribe", contents=[], config={},
             )
-            assert response == {"text": expected}
+            assert response.text == expected
         calls = [event for event in sdk_fakes.trace if event["operation"] == "generate_content"]
         assert len(calls) == len(media.TRANSCRIPTIONS)
     finally:

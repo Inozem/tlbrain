@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import os
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
@@ -700,6 +701,11 @@ def create_app(
                 return {"status": "noop"}
             if record.outbox_id.startswith(("tgaudioforward-", "tgaudioforwardlocal-")):
                 return await _dispatch_audio_recovery_forward(app, record)
+            if (app.state.telegram_managed_runtime
+                    and record.outbox_id.startswith("tg-preview-source-")):
+                numbered_preview = await _dispatch_numbered_retry_preview(app, payload, record)
+                if numbered_preview is not None:
+                    return numbered_preview
             publisher = app.state.telegram_notification_publisher
             task_notification = None
             if record.notification_id:
@@ -1024,6 +1030,73 @@ async def _dispatch_audio_recovery_forward(app: FastAPI, record: Any) -> dict[st
         except Exception:
             return JSONResponse({"error": "Audio retry enqueue unavailable"}, status_code=503)
     return {"status": result.get("status", "stale")}
+
+
+async def _dispatch_numbered_retry_preview(
+    app: FastAPI, payload: Mapping[str, Any], record: Any,
+) -> dict[str, Any] | JSONResponse | None:
+    """Run only an exact source task authorized by a numbered legacy retry."""
+    from core.integrations.firestore.client import get_client
+    from services.connectors.telegram.repository import TelegramRepository
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+
+    repository = TelegramRepository(get_client())
+    context_ref = repository.client.collection("telegram_sessions").document(record.context_id)
+    authorized: tuple[str, int, int] | None = None
+    for snapshot in await _offload_sync(lambda: list(context_ref.collection("drafts").stream())):
+        draft_id = snapshot.id
+        draft = snapshot.to_dict() or {}
+        binding = draft.get("numbered_retry_preview_requirement")
+        if (not isinstance(binding, dict)
+                or binding.get("context_id") != record.context_id
+                or binding.get("draft_id") != draft_id
+                or binding.get("manifest_digest") != draft.get("manifest_digest")
+                or binding.get("ordered_message_ids") != draft.get("ordered_message_ids")
+                or binding.get("save_intent_id") != draft.get("immutable_save_intent_id")
+                or binding.get("retry_operation_id") != draft.get("active_save_operation_id")
+                or binding.get("state") not in {"awaiting_preview", "ready"}):
+            continue
+        messages = await _offload_sync(repository.list_messages, record.context_id, draft_id)
+        match = next((source for source in messages
+            if type(source.get("message_id")) is int
+            and type(source.get("input_epoch")) is int
+            and source.get("message_id") in binding.get("ordered_message_ids", ())
+            and audio_source_operation_id(
+                record.context_id, draft_id, source["message_id"], source["input_epoch"],
+            ) == record.operation_id), None)
+        if match is not None:
+            authorized = draft_id, match["message_id"], match["input_epoch"]
+            break
+    if authorized is None:
+        # Preserve the existing managed worker for ordinary version-1 previews.
+        return None
+    publisher = app.state.telegram_notification_publisher
+    if publisher is None:
+        publisher = await _offload_sync(_notification_runtime)
+        app.state.telegram_notification_publisher = publisher
+    client = app.state.telegram_client or publisher.client
+    app.state.telegram_client = client
+    from core.integrations.gemini.client import make_client
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+
+    worker = getattr(app.state, "telegram_numbered_retry_preview_runtime", None)
+    if (worker is None
+            or getattr(getattr(worker, "repository", None), "client", None) is not repository.client
+            or getattr(worker, "telegram_client", None) is not client):
+        worker = TelegramAudioPreviewRuntime(
+            repository=repository, telegram_client=client,
+            gemini_client_factory=make_client, clock=publisher.clock,
+            outbox_publisher=_DurableOutboxPublisher(repository.client),
+        )
+        app.state.telegram_numbered_retry_preview_runtime = worker
+    preview_payload = {
+        **payload, "draft_id": authorized[0], "source_id": authorized[1],
+        "input_epoch": authorized[2],
+    }
+    result = await worker.handle_task(preview_payload)
+    if result.retryable:
+        return JSONResponse({"error": "Audio recovery preview pending"}, status_code=503)
+    return {"status": result.status}
 
 
 async def _publish_save_card_best_effort(publisher: Any, notification_id: str) -> None:

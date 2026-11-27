@@ -69,6 +69,23 @@ def _source_refs(client: Any, context_id: str, draft_id: str, source_id: int) ->
     return draft_ref, source_ref
 
 
+def _numbered_retry_preview_is_current(
+    draft: Mapping[str, Any], *, context_id: str, draft_id: str,
+) -> bool:
+    """Allow source work only for the exact accepted legacy recovery composition."""
+    binding = draft.get("numbered_retry_preview_requirement")
+    return bool(
+        isinstance(binding, Mapping)
+        and binding.get("context_id") == context_id
+        and binding.get("draft_id") == draft_id
+        and binding.get("manifest_digest") == draft.get("manifest_digest")
+        and binding.get("ordered_message_ids") == draft.get("ordered_message_ids")
+        and binding.get("save_intent_id") == draft.get("immutable_save_intent_id")
+        and binding.get("retry_operation_id") == draft.get("active_save_operation_id")
+        and binding.get("state") in {"awaiting_preview", "ready"}
+    )
+
+
 def _slot_ref(client: Any, slot_id: str) -> Any:
     return client.collection(AUDIO_ADMISSION_SLOTS).document(slot_id)
 
@@ -644,6 +661,137 @@ class TelegramAudioRetryStore:
 
 
 class _TelegramAudioPreviewMixin:
+    def ensure_numbered_retry_preview_manifest(
+        self, context_id: str, draft_id: str, source_id: int, *, now: datetime,
+    ) -> dict[str, Any] | None:
+        """Prepare metadata-only preview parts for a committed legacy transcript."""
+        context_id = _identifier(context_id, "context_id")
+        draft_id = _identifier(draft_id, "draft_id")
+        source_id = _integer(source_id, "source_id", minimum=1)
+        now = _aware(now, "now")
+        draft_ref, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> dict[str, Any] | None:
+            draft_snapshot = draft_ref.get(transaction=transaction)
+            source_snapshot = source_ref.get(transaction=transaction)
+            if not draft_snapshot.exists or not source_snapshot.exists:
+                return None
+            draft = draft_snapshot.to_dict() or {}
+            source = source_snapshot.to_dict() or {}
+            requirement = draft.get("numbered_retry_preview_requirement")
+            if (not isinstance(requirement, Mapping)
+                    or requirement.get("context_id") != context_id
+                    or requirement.get("draft_id") != draft_id
+                    or requirement.get("manifest_digest") != draft.get("manifest_digest")
+                    or requirement.get("ordered_message_ids") != draft.get("ordered_message_ids")
+                    or requirement.get("save_intent_id") != draft.get("immutable_save_intent_id")
+                    or requirement.get("state") != "awaiting_preview"
+                    or source_id not in requirement.get("ordered_message_ids", ())
+                    or source.get("message_id") != source_id
+                    or source.get("transcription_state") != "completed"):
+                return None
+            existing = source.get("transcription_response_manifest")
+            if isinstance(existing, Mapping):
+                return dict(existing)
+            try:
+                text = _read_source_transcript(
+                    self.client, transaction, source, context_id=context_id,
+                    draft_id=draft_id, source_id=source_id, input_epoch=None,
+                )
+                if not isinstance(text, str) or not text.strip():
+                    return None
+                from services.connectors.telegram.audio_preview import prepare_transcript_manifest
+
+                epoch = source.get("input_epoch")
+                if type(epoch) is not int or epoch < 1:
+                    epoch = 1
+                carrier_id = _accepted_audio_carrier(source) or source_id
+                manifest = prepare_transcript_manifest(
+                    text, context_id=context_id, draft_id=draft_id,
+                    source_id=source_id, input_epoch=epoch,
+                    accepted_audio_message_id=carrier_id,
+                    original_time_label=source.get("original_time_label"),
+                ).to_dict()
+            except (LookupError, TypeError, UnicodeError, ValueError):
+                return None
+            source.update({
+                "input_epoch": epoch,
+                "latest_input_message_id": carrier_id,
+                "transcription_digest": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "transcription_byte_length": len(text.encode("utf-8")),
+                "transcription_response_manifest": manifest,
+                "numbered_retry_preview_manifest_at": now,
+            })
+            transaction.set(source_ref, source)
+            return manifest
+
+        return _txn(self.client.transaction(max_attempts=5))
+
+    def ensure_numbered_retry_preview_work(
+        self, context_id: str, draft_id: str, source_id: int, *, now: datetime,
+    ) -> str | None:
+        """Enqueue exact cached transcript preview work for a numbered retry."""
+        context_id = _identifier(context_id, "context_id")
+        draft_id = _identifier(draft_id, "draft_id")
+        source_id = _integer(source_id, "source_id", minimum=1)
+        now = _aware(now, "now")
+        manifest = self.ensure_numbered_retry_preview_manifest(
+            context_id, draft_id, source_id, now=now,
+        )
+        if not isinstance(manifest, Mapping):
+            return None
+        draft_ref, source_ref = _source_refs(self.client, context_id, draft_id, source_id)
+
+        @firestore.transactional
+        def _txn(transaction: Any) -> str | None:
+            draft_snapshot = draft_ref.get(transaction=transaction)
+            source_snapshot = source_ref.get(transaction=transaction)
+            if not draft_snapshot.exists or not source_snapshot.exists:
+                return None
+            draft = draft_snapshot.to_dict() or {}
+            source = source_snapshot.to_dict() or {}
+            recovery = draft.get("numbered_retry_preview_requirement")
+            if (not _numbered_retry_preview_is_current(
+                    draft, context_id=context_id, draft_id=draft_id,
+                ) or not isinstance(recovery, Mapping)
+                    or recovery.get("state") != "awaiting_preview"
+                    or source.get("message_id") != source_id
+                    or source.get("transcription_state") != "completed"
+                    or source.get("transcription_response_manifest") != dict(manifest)):
+                return None
+            epoch = source.get("input_epoch")
+            if type(epoch) is not int or epoch < 1:
+                return None
+            try:
+                text = _read_source_transcript(
+                    self.client, transaction, source, context_id=context_id,
+                    draft_id=draft_id, source_id=source_id, input_epoch=epoch,
+                    require_committed=True,
+                )
+            except (LookupError, TypeError, UnicodeError, ValueError):
+                return None
+            if not isinstance(text, str) or not text.strip():
+                return None
+            operation_id = audio_source_operation_id(context_id, draft_id, source_id, epoch)
+            retry_id = recovery.get("retry_operation_id")
+            if not isinstance(retry_id, str) or not retry_id:
+                return None
+            identity = hashlib.sha256(
+                f"{context_id}\0{draft_id}\0{source_id}\0{epoch}\0{retry_id}".encode("utf-8")
+            ).hexdigest()
+            outbox_id = "tg-preview-source-" + identity
+            prepared = prepare_outbox_record_in_transaction(
+                self.client, transaction, outbox_id,
+                target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+                generation=epoch, schedule_at=now, now=now,
+                context_id=context_id, operation_id=operation_id,
+            )
+            write_prepared_outbox_record(transaction, prepared)
+            return outbox_id
+
+        return _txn(self.client.transaction(max_attempts=5))
+
     def read_audio_source_transcript(
         self, context_id: str, draft_id: str, source_id: int, input_epoch: int | None,
     ) -> str | None:
@@ -847,6 +995,9 @@ class _TelegramAudioPreviewMixin:
             if not all(snap.exists for snap in (context_snap, draft_snap, slot_snap, stage_snap)):
                 return TelegramAudioTranscriptCommitResult.STALE
             draft = draft_snap.to_dict() or {}
+            numbered_recovery = _numbered_retry_preview_is_current(
+                draft, context_id=lease.context_id, draft_id=lease.draft_id,
+            )
             slot = slot_snap.to_dict() or {}
             stage_record = _stage_from(stage_snap.to_dict() or {})
             processing = _processing(source)
@@ -862,8 +1013,8 @@ class _TelegramAudioPreviewMixin:
                     or stage_record.in_flight_attempt_id != publication.attempt_id
                     or stage_record.state is not StageState.RUNNING
                     or draft.get("draft_id") != lease.draft_id
-                    or draft.get("state") != "collecting"
-                    or draft.get("audio_preview_version") != 1
+                    or (draft.get("state") != "collecting" and not numbered_recovery)
+                    or (draft.get("audio_preview_version") != 1 and not numbered_recovery)
                     or not isinstance(draft.get("ordered_message_ids"), list)
                     or lease.source_id not in draft["ordered_message_ids"]
                     or source.get("message_id") != lease.source_id
@@ -931,6 +1082,9 @@ class _TelegramAudioPreviewMixin:
             lease.input_epoch, "transcribe",
         ).get()
         processing = _processing(source)
+        numbered_recovery = _numbered_retry_preview_is_current(
+            draft, context_id=lease.context_id, draft_id=lease.draft_id,
+        )
         file_id = source.get("latest_input_file_id") or source.get("audio_file_id")
         current = (
             context_exists
@@ -944,8 +1098,8 @@ class _TelegramAudioPreviewMixin:
             and processing.get("active_attempt_id") == attempt_id
             and _stage_from(stage_snapshot.to_dict() or {}).in_flight_attempt_id == attempt_id
             and draft.get("draft_id") == lease.draft_id
-            and draft.get("state") == "collecting"
-            and draft.get("audio_preview_version") == 1
+            and (draft.get("state") == "collecting" or numbered_recovery)
+            and (draft.get("audio_preview_version") == 1 or numbered_recovery)
             and lease.source_id in draft.get("ordered_message_ids", [])
             and source.get("input_epoch") == lease.input_epoch
             and _accepted_audio_carrier(source) == carrier_id
@@ -1003,14 +1157,17 @@ class _TelegramAudioPreviewMixin:
                 return None
             draft = draft_snap.to_dict() or {}
             source = source_snap.to_dict() or {}
+            numbered_recovery = _numbered_retry_preview_is_current(
+                draft, context_id=context_id, draft_id=draft_id,
+            )
             processing = _processing(source)
             text_state = _text_checkpoint_state(
                 self.client, transaction, source, context_id=context_id,
                 draft_id=draft_id, source_id=source_id, input_epoch=input_epoch,
             )
             if (draft.get("draft_id") != draft_id
-                    or draft.get("audio_preview_version") != 1
-                    or draft.get("state") != "collecting"
+                    or (draft.get("audio_preview_version") != 1 and not numbered_recovery)
+                    or (draft.get("state") != "collecting" and not numbered_recovery)
                     or not isinstance(draft.get("ordered_message_ids"), list)
                     or source_id not in draft["ordered_message_ids"]
                     or source.get("message_id") != source_id
