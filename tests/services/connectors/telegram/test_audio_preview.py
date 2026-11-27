@@ -489,6 +489,97 @@ def _queue_transcript(sdk_fakes, text: str) -> None:
     ))
 
 
+async def _post_managed_app(app, path: str, payload: dict[str, Any]):
+    """Call a specific protected managed app instance, including after restart."""
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://telegram.test",
+    ) as client:
+        return await client.post(path, headers={"Authorization": "Bearer fake-task"},
+                                 json=payload)
+
+
+def _managed_audio_preview_session(firestore_fake, sdk_fakes, monkeypatch, *,
+                                   message_id: int, update_id: int, file_id: str):
+    """Create a real Telegram audio source and return its emitted preview task."""
+    from tests.services.connectors.telegram.test_save_runtime import (
+        _default_telegram_runtime_harness, _selector_loop,
+    )
+    from services.connectors.telegram.repository import TelegramRepository
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+
+    runtime = _default_telegram_runtime_harness(
+        firestore_fake, sdk_fakes, monkeypatch, audio_preview_enabled=True,
+    )
+    update = {"update_id": update_id, "message": {
+        "message_id": message_id, "date": 1793320000,
+        "chat": {"id": 77, "type": "private"}, "from": {"id": 7},
+        "forward_origin": {"type": "user", "sender_user": {
+            "id": 44, "first_name": "Ada"}, "date": 1793310000},
+        "voice": {"file_id": file_id, "mime_type": "audio/ogg", "file_size": 32},
+    }}
+    assert asyncio.run(runtime.webhook(update), loop_factory=_selector_loop).status_code == 200
+    acknowledgement = next(item["body"] for item in runtime.task_requests
+                           if item["body"].get("notification_id"))
+    assert asyncio.run(runtime.deliver(acknowledgement),
+                       loop_factory=_selector_loop).status_code == 200
+    close_task = next(item["body"] for item in runtime.task_requests
+                      if item["body"].get("outbox_id", "").startswith("tgcard-close-"))
+    assert asyncio.run(runtime.deliver(close_task),
+                       loop_factory=_selector_loop).status_code == 200
+
+    context_id = "77_default"
+    repository = TelegramRepository(runtime.db, audio_preview_enabled=True)
+    draft_id = repository.get_context(context_id)["active_draft_id"]
+    source = next(row for row in repository.list_messages(context_id, draft_id)
+                  if row["message_id"] == message_id)
+    operation_id = audio_source_operation_id(
+        context_id, draft_id, message_id, source["input_epoch"],
+    )
+    task = next(item["body"] for item in runtime.task_requests
+                if item["body"].get("target_kind") == "telegram_dispatch"
+                and item["body"].get("operation_id") == operation_id)
+    return runtime, repository, context_id, draft_id, source, task
+
+
+def _restart_managed_telegram_app(runtime):
+    from services.connectors.telegram.app.main import create_app
+
+    return create_app(
+        webhook_secret="synthetic-webhook-secret",
+        notification_publisher=runtime.app.state.telegram_notification_publisher,
+        oidc_verifier=lambda _token: type("Identity", (), {"authorized": True})(),
+        telegram_enabled=True,
+    )
+
+
+def _sent_inline_button(runtime, notification, text):
+    return next(
+        button for _method, payload in reversed(runtime.sent)
+        if payload.get("message_id") == notification.get("message_id")
+        for row in (payload.get("reply_markup") or {}).get("inline_keyboard", [])
+        for button in row if button.get("text") == text
+    )
+
+
+def _assert_audio_payload_not_persisted(firestore_fake, task_requests):
+    from base64 import b64encode
+    from tests.fixtures.telegram_audio_media import OGG_OPUS
+
+    marker = b64encode(OGG_OPUS).decode("ascii")
+    stack = [firestore_fake.documents, task_requests]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            stack.extend(value.keys())
+            stack.extend(value.values())
+        elif isinstance(value, (list, tuple, set)):
+            stack.extend(value)
+        elif isinstance(value, bytes):
+            assert OGG_OPUS not in value
+        elif isinstance(value, str):
+            assert marker not in value
+
+
 def _assert_no_pre_save_analysis(system: _PreviewSystem, expected_audio_calls: int) -> None:
     events = system.sdk_fakes.trace
     gemini = [event for event in events if event.get("boundary") == "gemini"
@@ -1506,3 +1597,699 @@ def test_preview_runtime_continues_parts_after_confirmed_third_send(
     )
     assert notification["state"] == "delivered"
     assert notification["send_attempts_started"] == 3
+
+
+@pytest.mark.offline
+def test_live_audio_cleanup_finishes_after_indexed_save_then_is_not_replayed(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A live owner finishes bounded deletion after Save removes its transcript."""
+    import threading
+    import time
+    from core.integrations.firestore.outbox import get_outbox_record, task_payload
+    from services.connectors.telegram.client import TelegramClient
+    from tests.services.connectors.telegram.test_save_runtime import (
+        _selector_loop,
+    )
+
+    message_id = 7901
+    runtime, repository, context_id, draft_id, source, preview_task = _managed_audio_preview_session(
+        firestore_fake, sdk_fakes, monkeypatch, message_id=message_id,
+        update_id=27901, file_id="audio-owned-7901",
+    )
+
+    transcript = "the exact synthetic transcript survives audio deletion and Save"
+    _queue_transcript(sdk_fakes, transcript)
+    entered, release = threading.Event(), threading.Event()
+    deletion_calls = []
+    performed_deletions = []
+    original_cleanup = TelegramClient.cleanup_download
+
+    async def controlled_cleanup(client, download):
+        deletion_calls.append(download)
+        if len(deletion_calls) == 1:
+            raise RuntimeError("synthetic first deletion failure")
+        if len(deletion_calls) == 2:
+            entered.set()
+            if not await asyncio.to_thread(release.wait, 30):
+                raise TimeoutError("controlled audio deletion was not released")
+            raise RuntimeError("synthetic second deletion failure")
+        performed_deletions.append(download)
+        await original_cleanup(client, download)
+
+    monkeypatch.setattr(TelegramClient, "cleanup_download", controlled_cleanup)
+    first_record = get_outbox_record(runtime.db, preview_task["outbox_id"])
+    preview_task = task_payload(first_record)
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(
+        lambda: asyncio.run(runtime.dispatch(preview_task), loop_factory=_selector_loop),
+    )
+    try:
+        assert entered.wait(10), "preview did not reach the second deletion attempt"
+        context = repository.get_context(context_id)
+        draft_id = context["active_draft_id"]
+        source = next(row for row in repository.list_messages(context_id, draft_id)
+                      if row["message_id"] == message_id)
+        assert source["transcription_state"] == "completed"
+        assert source["transcription_text"] == transcript
+        assert source.get("transcription_ref") is None
+        assert len(deletion_calls) == 2 and performed_deletions == []
+
+        deadline = time.monotonic() + 10
+        delivered_reply = False
+        delivered_record = False
+        while time.monotonic() < deadline:
+            delivered_reply = any(
+                method == "sendMessage"
+                and payload.get("reply_parameters", {}).get("message_id") == message_id
+                and payload.get("text") == transcript
+                for method, payload in runtime.sent
+            )
+            delivered_record = any(
+                (row.to_dict() or {}).get("source_id") == message_id
+                and (row.to_dict() or {}).get("preview_part") is True
+                and (row.to_dict() or {}).get("state") == "delivered"
+                for row in runtime.db.collection("notification_outbox").stream()
+            )
+            if delivered_reply and delivered_record:
+                break
+            time.sleep(0.01)
+        assert delivered_reply, "the committed transcript reply was not delivered"
+        assert delivered_record, "the transcript delivery was not durably confirmed"
+        _assert_audio_payload_not_persisted(firestore_fake, runtime.task_requests)
+
+        # This observes the real card state while the first failed attempt is
+        # still owned by a live worker; do not fabricate a Save receipt.
+        deadline = time.monotonic() + 5
+        receipt = None
+        save_button = None
+        while time.monotonic() < deadline:
+            receipt_id = repository.get_context(context_id).get(
+                "latest_receipt_notification_id",
+            )
+            receipt = repository.get_notification(receipt_id) if isinstance(receipt_id, str) else None
+            if receipt and receipt.get("receipt_control_token"):
+                try:
+                    save_button = _sent_inline_button(runtime, receipt, "Save")
+                except StopIteration:
+                    save_button = None
+                if save_button is not None:
+                    break
+            time.sleep(0.01)
+        assert receipt is not None and receipt.get("receipt_control_token"), (
+            "preview readiness did not expose the Save control during owned cleanup"
+        )
+        assert save_button is not None, "Telegram has not delivered the Save button"
+        document_id = "doc-audio-cleanup-race"
+        _click_receipt_save_and_index(
+            runtime, sdk_fakes, monkeypatch, receipt=receipt,
+            context_id=context_id, draft_id=draft_id, message_id=message_id,
+            expected_text=transcript[:40], document_id=document_id,
+        )
+        assert repository.get_draft(context_id, draft_id)["state"] == "cleaned"
+        assert repository.list_messages(context_id, draft_id) == []
+        assert len(deletion_calls) == 2 and performed_deletions == []
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    preview_result = future.result(timeout=20)
+    assert preview_result.status_code == 200, preview_result.text
+    assert len(deletion_calls) == 3 and performed_deletions == [deletion_calls[2]]
+    assert len({id(resource) for resource in deletion_calls}) == 1
+    audio_requests = list(runtime.audio_requests)
+    runtime.app.state.telegram_audio_preview_runtime = None
+    replay = asyncio.run(runtime.dispatch(preview_task), loop_factory=_selector_loop)
+    assert replay.status_code == 200, replay.text
+    assert len(deletion_calls) == 3 and runtime.audio_requests == audio_requests
+
+
+@pytest.mark.offline
+def test_lost_download_before_transcript_requests_addressed_resend_after_app_restart(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """An input lost after download start is not fetched again after restart."""
+    message_id = 7911
+    runtime, repository, context_id, draft_id, source, preview_task = _managed_audio_preview_session(
+        firestore_fake, sdk_fakes, monkeypatch, message_id=message_id,
+        update_id=27911, file_id="audio-lost-before-text",
+    )
+    from tests.services.connectors.telegram.test_save_runtime import _selector_loop
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+    download_received, release_download = threading.Event(), threading.Event()
+    active = {}
+    cancellation_acknowledged = threading.Event()
+    original_handle = TelegramAudioPreviewRuntime.handle_task
+
+    async def hold_after_download(response):
+        if response.request.method == "GET" and response.request.url.path.endswith(".ogg"):
+            download_received.set()
+            await asyncio.to_thread(release_download.wait, 30)
+
+    async def track_active(worker, *args, **kwargs):
+        active["loop"] = asyncio.get_running_loop()
+        active["task"] = asyncio.current_task()
+        try:
+            return await original_handle(worker, *args, **kwargs)
+        finally:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                cancellation_acknowledged.set()
+
+    monkeypatch.setattr(TelegramAudioPreviewRuntime, "handle_task", track_active)
+    runtime.audio_response_hook["callback"] = hold_after_download
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(
+        lambda: asyncio.run(runtime.dispatch(preview_task), loop_factory=_selector_loop),
+    )
+    try:
+        assert download_received.wait(10), "audio bytes were not received before simulated loss"
+        started = next(row for row in repository.list_messages(context_id, draft_id)
+                       if row["message_id"] == message_id)
+        assert started.get("input_started_at") is not None
+        assert not any(method == "sendMessage" and "Resend audio" in payload.get("text", "")
+                       for method, payload in runtime.sent)
+        check_task = next(item["body"] for item in runtime.task_requests
+                          if item["body"].get("outbox_id", "").startswith("tgaudiocheck-"))
+        loop, task = active["loop"], active["task"]
+        assert loop.is_running() and task is not None and not task.done()
+        loop.call_soon_threadsafe(task.cancel)
+        assert cancellation_acknowledged.wait(10), "active handler did not acknowledge cancellation"
+    finally:
+        release_download.set()
+        executor.shutdown(wait=True)
+    try:
+        failed = future.result(timeout=10)
+    except asyncio.CancelledError:
+        failed = None
+    assert failed is None or failed.status_code in {200, 503}
+    lost = next(row for row in repository.list_messages(context_id, draft_id)
+                if row["message_id"] == message_id)
+    assert lost.get("transcription_state") != "completed"
+    assert not [event for event in sdk_fakes.trace
+                if event.get("boundary") == "gemini"
+                and event.get("operation") == "generate_content"
+                and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"]
+    audio_request_count = len(runtime.audio_requests)
+    _assert_audio_payload_not_persisted(firestore_fake, runtime.task_requests)
+
+    restarted_app = _restart_managed_telegram_app(runtime)
+    from core.integrations.firestore.outbox import get_outbox_record
+    lease_check = get_outbox_record(runtime.db, check_task["outbox_id"])
+    assert lease_check is not None
+    processing = lost.get("audio_processing") or {}
+    lease_deadline = max(processing["expires_at"], processing["rpc_deadline_at"])
+    runtime.clock.value = max(runtime.clock.value, lease_check.schedule_at, lease_deadline)
+    checked = asyncio.run(_post_managed_app(
+        restarted_app, "/internal/dispatch", check_task,
+    ), loop_factory=_selector_loop)
+    assert checked.status_code == 200, checked.text
+    awaiting = next(row for row in repository.list_messages(context_id, draft_id)
+                    if row["message_id"] == message_id)
+    assert awaiting.get("audio_input_state") == "awaiting_resend"
+    request_id = awaiting["audio_recovery_request_id"]
+    notification_outbox_id = repository.audio_recovery_request_outbox_ids(request_id)[0]
+    from core.integrations.firestore.outbox import task_payload
+    notification_record = get_outbox_record(runtime.db, notification_outbox_id)
+    assert notification_record is not None
+    delivery_task = task_payload(notification_record)
+    delivered = asyncio.run(_post_managed_app(
+        restarted_app, "/internal/deliver", delivery_task,
+    ), loop_factory=_selector_loop)
+    assert delivered.status_code == 200, delivered.text
+    assert len(runtime.audio_requests) == audio_request_count
+    prompts = [payload for method, payload in runtime.sent
+               if method == "sendMessage" and "Resend audio" in payload.get("text", "")]
+    assert len(prompts) == 1
+    assert prompts[0]["reply_parameters"]["message_id"] == message_id
+    assert any(button.get("text") == "Resend audio"
+               for row in prompts[0]["reply_markup"]["inline_keyboard"] for button in row)
+
+
+@pytest.mark.offline
+def test_committed_transcript_survives_reply_failure_and_restarts_without_audio_replay(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A recreated app retries the saved reply without re-fetching or transcribing."""
+    from tests.services.connectors.telegram.test_save_runtime import _selector_loop
+    from services.connectors.telegram.client import TelegramClient
+
+    message_id = 7921
+    runtime, repository, context_id, draft_id, source, source_task = _managed_audio_preview_session(
+        firestore_fake, sdk_fakes, monkeypatch, message_id=message_id,
+        update_id=27921, file_id="audio-committed-before-delivery",
+    )
+
+    transcript = "durable text outlives the failed Telegram reply"
+    _queue_transcript(sdk_fakes, transcript)
+    deletion_calls = []
+    original_cleanup = TelegramClient.cleanup_download
+
+    async def record_cleanup(client, download):
+        deletion_calls.append(download)
+        await original_cleanup(client, download)
+
+    monkeypatch.setattr(TelegramClient, "cleanup_download", record_cleanup)
+    runtime.bot_responses.append(httpx.Response(429, json={
+        "ok": False, "error_code": 429, "parameters": {"retry_after": 7},
+    }))
+    first = asyncio.run(runtime.dispatch(source_task), loop_factory=_selector_loop)
+    assert first.status_code == 503, first.text
+    committed = next(row for row in repository.list_messages(context_id, draft_id)
+                     if row["message_id"] == message_id)
+    assert committed.get("transcription_state") == "completed"
+    assert committed.get("transcription_text") == transcript
+    preview_manifest = committed["transcription_response_manifest"]
+    failed_reply = repository.get_notification(
+        preview_manifest["parts"][0]["notification_id"],
+    )
+    assert failed_reply["last_outcome"] == "rate_limited"
+    assert failed_reply["send_attempts_started"] == 1
+    assert len(deletion_calls) == 1
+    initial_audio_requests = list(runtime.audio_requests)
+    transcription_calls = [event for event in sdk_fakes.trace
+                           if event.get("boundary") == "gemini"
+                           and event.get("operation") == "generate_content"
+                           and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"]
+    assert len(transcription_calls) == 1
+
+    _assert_audio_payload_not_persisted(firestore_fake, runtime.task_requests)
+
+    restarted_app = _restart_managed_telegram_app(runtime)
+    replay = asyncio.run(_post_managed_app(restarted_app, "/internal/dispatch", source_task),
+                         loop_factory=_selector_loop)
+    if replay.status_code == 503:
+        runtime.clock.value += timedelta(seconds=7)
+        replay = asyncio.run(_post_managed_app(
+            restarted_app, "/internal/dispatch", source_task,
+        ), loop_factory=_selector_loop)
+    assert replay.status_code == 200, replay.text
+    assert runtime.audio_requests == initial_audio_requests
+    assert len([event for event in sdk_fakes.trace
+                if event.get("boundary") == "gemini"
+                and event.get("operation") == "generate_content"
+                and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"]) == 1
+    assert len(deletion_calls) == 1
+    delivered_reply = repository.get_notification(failed_reply["notification_id"])
+    assert delivered_reply["state"] == "delivered"
+    assert delivered_reply["send_attempts_started"] == 2
+    assert any(method == "sendMessage"
+               and payload.get("reply_parameters", {}).get("message_id") == message_id
+               and payload.get("text") == transcript
+               for method, payload in runtime.sent)
+
+
+@pytest.mark.offline
+def test_cancelled_cleanup_handler_drops_remaining_attempts_across_redelivery_and_restart(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """Only the live handler owns deletion; cancellation drops its unfinished work."""
+    import time
+    from tests.services.connectors.telegram.test_save_runtime import (
+        _selector_loop,
+    )
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+    from services.connectors.telegram.client import TelegramClient
+
+    message_id = 7931
+    runtime, repository, context_id, draft_id, source, source_task = _managed_audio_preview_session(
+        firestore_fake, sdk_fakes, monkeypatch, message_id=message_id,
+        update_id=27931, file_id="audio-cleanup-interrupted",
+    )
+    _queue_transcript(sdk_fakes, "committed before handler cancellation")
+    entered, release = threading.Event(), threading.Event()
+    cancellation_acknowledged = threading.Event()
+    deletion_calls = []
+    original_cleanup = TelegramClient.cleanup_download
+    original_handle = TelegramAudioPreviewRuntime.handle_task
+    active_task = {}
+
+    async def controlled_cleanup(client, download):
+        deletion_calls.append(download)
+        if len(deletion_calls) == 1:
+            raise RuntimeError("synthetic first cleanup failure")
+        entered.set()
+        await asyncio.to_thread(release.wait, 30)
+        raise RuntimeError("synthetic interrupted cleanup retry")
+
+    async def track_active_task(worker, *args, **kwargs):
+        active_task["loop"] = asyncio.get_running_loop()
+        active_task["task"] = asyncio.current_task()
+        try:
+            return await original_handle(worker, *args, **kwargs)
+        finally:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                cancellation_acknowledged.set()
+
+    monkeypatch.setattr(TelegramClient, "cleanup_download", controlled_cleanup)
+    monkeypatch.setattr(TelegramAudioPreviewRuntime, "handle_task", track_active_task)
+    from core.integrations.firestore.outbox import get_outbox_record, task_payload
+    source_record = get_outbox_record(runtime.db, source_task["outbox_id"])
+    source_task = task_payload(source_record)
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(
+        lambda: asyncio.run(runtime.dispatch(source_task), loop_factory=_selector_loop),
+    )
+    try:
+        assert entered.wait(10), "the owned cleanup retry did not start"
+        current = next(row for row in repository.list_messages(context_id, draft_id)
+                       if row["message_id"] == message_id)
+        assert current.get("transcription_state") == "completed"
+        assert deletion_calls[0] is deletion_calls[1]
+        lease_check_task = next(item["body"] for item in runtime.task_requests
+                                if item["body"].get("outbox_id", "").startswith("tgaudiocheck-"))
+        manifest = current.get("transcription_response_manifest")
+        assert manifest and manifest["parts"]
+        notification_id = manifest["parts"][0]["notification_id"]
+        source_notification = None
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            source_notification = repository.get_notification(notification_id)
+            if source_notification and source_notification.get("state") == "delivered":
+                break
+            time.sleep(0.01)
+        assert source_notification and source_notification.get("state") == "delivered"
+        delivery_tasks = [item["body"] for item in runtime.task_requests
+                          if item["body"].get("notification_id")]
+        loop, task = active_task["loop"], active_task["task"]
+        assert loop.is_running() and task is not None and not task.done()
+        loop.call_soon_threadsafe(task.cancel)
+        assert cancellation_acknowledged.wait(10), "handler did not acknowledge cancellation"
+        release.set()
+        try:
+            future.result(timeout=10)
+        except asyncio.CancelledError:
+            pass
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    restarted_app = _restart_managed_telegram_app(runtime)
+    for replay_task, path in ((source_task, "/internal/dispatch"),
+                              (lease_check_task, "/internal/dispatch"),
+                              *((task, "/internal/deliver") for task in delivery_tasks)):
+        replay = asyncio.run(
+            _post_managed_app(restarted_app, path, replay_task),
+            loop_factory=_selector_loop,
+        )
+        assert replay.status_code == 200, replay.text
+    assert len(deletion_calls) == 2
+    assert deletion_calls[0] is deletion_calls[1]
+    assert any(method == "sendMessage"
+               and payload.get("reply_parameters", {}).get("message_id") == message_id
+               for method, payload in runtime.sent)
+
+
+def _click_receipt_save_and_index(runtime, sdk_fakes, monkeypatch, *, receipt,
+                                  context_id, draft_id, message_id, expected_text,
+                                  document_id):
+    """Use the delivered card, real Save/index workers, and their receipts."""
+    from google.genai import types
+    from core.integrations.firestore.outbox import get_outbox_record, task_payload
+    from tests.services.connectors.telegram.test_save_runtime import _selector_loop
+
+    for key, value in {
+        "GOOGLE_REFRESH_TOKEN": "pytest-synthetic-refresh",
+        "GOOGLE_CLIENT_ID": "pytest-synthetic-client",
+        "GOOGLE_CLIENT_SECRET": "pytest-synthetic-secret",
+        "ROOT_FOLDER_URL": "https://drive.google.com/drive/folders/pytest-synthetic-root",
+        "DIALOG_OPERATIONS_QUEUE": "pytest-dialog-operations-queue",
+        "VECTOR_SYNC_URL": "https://vector-sync.pytest.invalid",
+    }.items():
+        monkeypatch.setenv(key, value)
+    sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(parts=[types.Part(
+            text=json.dumps({"title": "Cleanup retry transcript", "folder_path": ["Client"]}),
+        )]))],
+    ))
+    sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(parts=[]))],
+    ))
+    sdk_fakes.drive.queue("files.create", response={"id": document_id})
+    for _ in range(12):
+        sdk_fakes.docs.queue("documents.get", response={"revisionId": "rev-empty", "body": {
+            "content": [{"paragraph": {"elements": [
+                {"textRun": {"content": "\n"}},
+            ]}}],
+        }})
+    sdk_fakes.docs.queue("documents.batchUpdate", response={"revisionId": "rev-filled"})
+    for index in range(20):
+        sdk_fakes.drive.queue("files.get", response={
+            "id": document_id, "mimeType": "application/vnd.google-apps.document",
+            "parents": ["folder-client"], "modifiedTime": f"cleanup-read-{index}",
+        })
+
+    from tests.fixtures import sdk_fakes as sdk_module
+    original_execute = sdk_module._Request.execute
+    inserted = {"text": None}
+
+    def docs_roundtrip(request, **kwargs):
+        result = original_execute(request, **kwargs)
+        if request.boundary == "docs" and request.operation == "documents.batchUpdate":
+            inserted["text"] = request.args["body"]["requests"][0]["insertText"]["text"]
+        if (request.boundary == "docs" and request.operation == "documents.get"
+                and request.args.get("documentId") == document_id
+                and inserted["text"] is not None):
+            return {"revisionId": "rev-filled", "body": {"content": [
+                {"paragraph": {"elements": [{"textRun": {"content": inserted["text"]}}]}},
+            ]}}
+        return result
+
+    monkeypatch.setattr(sdk_module._Request, "execute", docs_roundtrip)
+    from services.connectors.telegram.repository import TelegramRepository
+    repository = TelegramRepository(runtime.db, audio_preview_enabled=True)
+    persisted = repository.read_audio_source_transcript(
+        context_id, draft_id, message_id,
+        next(row for row in repository.list_messages(context_id, draft_id)
+             if row["message_id"] == message_id)["input_epoch"],
+    )
+    assert persisted and expected_text in persisted
+    assert any(method == "sendMessage"
+               and payload.get("reply_parameters", {}).get("message_id") == message_id
+               and expected_text in payload.get("text", "")
+               for method, payload in runtime.sent)
+    receipt_button = next(
+        button for row in receipt["reply_markup"]["inline_keyboard"]
+        for button in row if button.get("text") == "Save"
+    )
+    sent_button = _sent_inline_button(runtime, receipt, "Save")
+    assert sent_button["callback_data"] == receipt_button["callback_data"]
+    button = sent_button
+    callback = {"update_id": 27990, "callback_query": {
+        "id": "click-delivered-audio-save", "from": {"id": 7},
+        "message": {"message_id": receipt["message_id"], "date": 1793320000,
+                    "chat": {"id": 77, "type": "private"}},
+        "data": button["callback_data"],
+    }}
+    accepted = asyncio.run(runtime.webhook(callback), loop_factory=_selector_loop)
+    assert accepted.status_code == 200, accepted.text
+    save_operation_id = repository.get_context(context_id)["reserved_operation_id"]
+    save_operation = runtime.db.collection("telegram_sessions").document(context_id).collection(
+        "operations").document(save_operation_id).get().to_dict()
+    assert save_operation["typed_action"]["action"] == "receipt_save"
+    assert save_operation["typed_action"]["notification_id"] == receipt["notification_id"]
+
+    managed_app = runtime.app
+    for _ in range(12):
+        save_task = next(item["body"] for item in reversed(runtime.task_requests)
+                         if item["body"].get("operation_id") == save_operation_id
+                         and item["body"].get("target_kind") == "telegram_dispatch"
+                         and not item["body"].get("notification_id"))
+        saved = asyncio.run(_post_managed_app(managed_app, "/internal/dispatch", save_task),
+                            loop_factory=_selector_loop)
+        assert saved.status_code == 200, saved.text
+        core_operation = runtime.db.collection("dialog_operations").document(
+            save_operation_id,
+        ).get().to_dict() or {}
+        if core_operation.get("doc_id") == document_id:
+            break
+        runtime.clock.advance()
+    else:
+        pytest.fail("receipt Save did not create its single document")
+    document_text = inserted["text"]
+    assert document_text and expected_text in document_text
+    index_task = next(item for item in runtime.task_requests
+                      if item["url"].endswith(f"/sync/doc/{document_id}"))
+    monkeypatch.setattr("services.vector_sync.app.main.get_file_parent_folder_id",
+                        lambda _doc_id: ("folder-client", False, "Cleanup retry transcript"))
+    monkeypatch.setattr("services.vector_sync.app.main.read_google_doc",
+                        lambda _doc_id: document_text)
+    monkeypatch.setattr("core.integrations.google_docs.reader.read_google_doc",
+                        lambda _doc_id, **_kwargs: document_text)
+    monkeypatch.setattr("core.indexing.processor.read_google_doc",
+                        lambda _doc_id: document_text)
+    from services.vector_sync.app.main import app as vector_app
+
+    async def sync_document():
+        transport = httpx.ASGITransport(app=vector_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://vector.test") as client:
+            return await client.post(f"/sync/doc/{document_id}", json=index_task["body"])
+
+    indexed = asyncio.run(sync_document(), loop_factory=_selector_loop)
+    assert indexed.status_code == 200 and indexed.json()["status"] == "ok", indexed.text
+    core_operation = runtime.db.collection("dialog_operations").document(
+        save_operation_id,
+    ).get().to_dict()
+    generation = core_operation["desired_content_hash"]
+    index_receipt = runtime.db.collection("index_completions").document(document_id).collection(
+        "generations").document(generation).get().to_dict()
+    assert index_receipt["status"] == "completed"
+    wake_task = next(item["body"] for item in runtime.task_requests
+                     if item["body"].get("target_kind") == "telegram_dispatch"
+                     and item["body"].get("operation_id") == save_operation_id
+                     and item["body"].get("outbox_id") != save_task["outbox_id"]
+                     and not item["body"].get("notification_id"))
+    wake = task_payload(get_outbox_record(runtime.db, wake_task["outbox_id"]))
+    completed = None
+    for _ in range(12):
+        completed = asyncio.run(_post_managed_app(managed_app, "/internal/dispatch", wake),
+                                loop_factory=_selector_loop)
+        assert completed.status_code == 200, completed.text
+        draft = repository.get_draft(context_id, draft_id)
+        if draft["state"] == "cleaned":
+            break
+        status_task = next((item["body"] for item in reversed(runtime.task_requests)
+                            if item["body"].get("target_kind") == "telegram_status_check"), None)
+        if status_task is not None:
+            runtime.app.state.telegram_status_check_worker.clock = runtime.clock
+            runtime.clock.value += timedelta(seconds=60)
+            status = asyncio.run(_post_managed_app(
+                managed_app, "/internal/status-check", status_task,
+            ), loop_factory=_selector_loop)
+            assert status.status_code == 200, status.text
+        from services.connectors.telegram.queue import _current_head_wakeup
+        current_wake = _current_head_wakeup(runtime.db, context_id, pending_only=False)
+        assert current_wake is not None
+        wake = task_payload(current_wake)
+    final_draft = repository.get_draft(context_id, draft_id)
+    assert final_draft["state"] == "cleaned", {
+        "state": final_draft["state"],
+        "operation": {key: (runtime.db.collection("dialog_operations").document(
+            save_operation_id,
+        ).get().to_dict() or {}).get(key) for key in (
+            "state", "doc_id", "desired_content_hash", "last_error", "index_status",
+        )},
+        "tasks": [(item["body"].get("target_kind"), item["body"].get("outbox_id"))
+                  for item in runtime.task_requests[-8:]],
+    }
+    draft = repository.get_draft(context_id, draft_id)
+    assert draft["state"] == "cleaned"
+    assert repository.list_messages(context_id, draft_id) == []
+    return repository
+
+
+@pytest.mark.offline
+def test_exhausted_audio_cleanup_still_allows_real_save_index_and_exact_parts_cleanup(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """A fully previewed transcript saves after owned cleanup exhausts its budget."""
+    from core.integrations.firestore.input_parts import (
+        publish_source_input_manifest, stage_source_input_parts,
+    )
+    from google.cloud import firestore
+    from services.connectors.telegram.client import TelegramClient
+    from tests.services.connectors.telegram.test_save_runtime import (
+        _selector_loop,
+    )
+
+    message_id = 7941
+    runtime, repository, context_id, draft_id, source, source_task = _managed_audio_preview_session(
+        firestore_fake, sdk_fakes, monkeypatch, message_id=message_id,
+        update_id=27941, file_id="audio-exhausted-cleanup",
+    )
+
+    transcript = "\u0416" * (256 * 1024 + 1)
+    assert len(transcript.encode("utf-8")) > 512 * 1024
+    _queue_transcript(sdk_fakes, transcript)
+    deletion_calls = []
+
+    async def fail_owned_cleanup(_client, download):
+        deletion_calls.append(download)
+        raise RuntimeError("synthetic persistent cleanup failure")
+
+    monkeypatch.setattr(TelegramClient, "cleanup_download", fail_owned_cleanup)
+    preview_result = asyncio.run(runtime.dispatch(source_task), loop_factory=_selector_loop)
+    assert preview_result.status_code == 200, preview_result.text
+    assert len(deletion_calls) == 3
+    assert len({id(resource) for resource in deletion_calls}) == 1
+    source = next(row for row in repository.list_messages(context_id, draft_id)
+                  if row["message_id"] == message_id)
+    assert source["transcription_state"] == "completed"
+    assert source.get("transcription_ref")
+    from tests.services.connectors.telegram.test_save_workflow import _snapshot_transcript_parts
+    target_parts_snapshot = _snapshot_transcript_parts(
+        runtime.db, context_id=context_id, draft_id=draft_id, source_id=message_id,
+    )
+    assert target_parts_snapshot["part_ids"]
+    assert len([payload for method, payload in runtime.sent
+                if method == "sendMessage"
+                and payload.get("reply_parameters", {}).get("message_id") == message_id]) > 1
+
+    sibling_draft_id, sibling_source_id = "draft-independent-positive-control", 8991
+    sibling_ref = runtime.db.collection("telegram_sessions").document(context_id).collection(
+        "drafts").document(sibling_draft_id)
+    sibling_ref.set({"draft_id": sibling_draft_id, "state": "collecting",
+                     "cleanup_state": "pending"})
+    sibling_source = sibling_ref.collection("messages").document(str(sibling_source_id))
+    sibling = stage_source_input_parts(
+        runtime.db, context_id=context_id, draft_id=sibling_draft_id,
+        source_id=sibling_source_id, input_epoch=1,
+        payload=b"independent transcript" * 500,
+    )
+
+    @firestore.transactional
+    def publish_sibling(transaction):
+        publish_source_input_manifest(runtime.db, transaction, sibling)
+        transaction.set(sibling_source, {
+            "message_id": sibling_source_id, "input_epoch": 1,
+            "transcription_state": "completed", "transcription_ref": sibling.input_ref,
+            "transcription_digest": sibling.manifest["sha256"],
+            "transcription_byte_length": sibling.manifest["byte_length"],
+        })
+
+    publish_sibling(runtime.db.transaction())
+    sibling_parts = sibling_source.collection("transcript_parts")
+    sibling_manifest_id = sibling.input_ref.rsplit("/", 1)[1]
+    sibling_part_ids = [row.id for row in sibling_parts.stream()
+                        if row.id != sibling_manifest_id]
+    assert sibling_part_ids
+
+    audio_requests_before_replay = list(runtime.audio_requests)
+    live_replay = asyncio.run(runtime.dispatch(source_task), loop_factory=_selector_loop)
+    assert live_replay.status_code == 200, live_replay.text
+    assert len(deletion_calls) == 3
+    assert runtime.audio_requests == audio_requests_before_replay
+    pre_save_restarted_app = _restart_managed_telegram_app(runtime)
+    restarted_replay = asyncio.run(_post_managed_app(
+        pre_save_restarted_app, "/internal/dispatch", source_task,
+    ), loop_factory=_selector_loop)
+    assert restarted_replay.status_code == 200, restarted_replay.text
+    assert len(deletion_calls) == 3
+    assert runtime.audio_requests == audio_requests_before_replay
+
+    context = repository.get_context(context_id)
+    receipt_id = context["latest_receipt_notification_id"]
+    receipt = repository.get_notification(receipt_id)
+    assert receipt and receipt.get("receipt_control_token")
+    _click_receipt_save_and_index(
+        runtime, sdk_fakes, monkeypatch, receipt=receipt,
+        context_id=context_id, draft_id=draft_id, message_id=message_id,
+        expected_text=transcript[:8], document_id="doc-exhausted-audio-cleanup",
+    )
+
+    assert deletion_calls and len(deletion_calls) == 3
+    assert repository.get_draft(context_id, draft_id)["state"] == "cleaned"
+    audio_requests = list(runtime.audio_requests)
+    restarted_app = _restart_managed_telegram_app(runtime)
+    replay = asyncio.run(_post_managed_app(restarted_app, "/internal/dispatch", source_task),
+                         loop_factory=_selector_loop)
+    assert replay.status_code == 200, replay.text
+    assert len(deletion_calls) == 3 and runtime.audio_requests == audio_requests
+    from tests.services.connectors.telegram.test_save_workflow import (
+        _assert_certificate_scoped_transcript_cleanup,
+    )
+    _assert_certificate_scoped_transcript_cleanup(
+        runtime.db, target_parts_snapshot, sibling_source_ref=sibling_source,
+        sibling_manifest_id=sibling_manifest_id, sibling_part_ids=set(sibling_part_ids),
+    )

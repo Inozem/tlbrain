@@ -79,6 +79,78 @@ def _cleanup_type():
     ).TelegramDraftCleanup
 
 
+def _snapshot_transcript_parts(db, *, context_id, draft_id, source_id):
+    """Read the real READY transcript manifest and every stored part."""
+    source_ref = (db.collection("telegram_sessions").document(context_id)
+                  .collection("drafts").document(draft_id)
+                  .collection("messages").document(str(source_id)))
+    source = source_ref.get().to_dict()
+    assert source and source.get("transcription_ref")
+    parts_ref = source_ref.collection("transcript_parts")
+    manifest_id = source["transcription_ref"].rsplit("/", 1)[1]
+    manifest = parts_ref.document(manifest_id).get().to_dict()
+    assert manifest and manifest.get("ready") is True
+    part_rows = [row for row in parts_ref.stream() if row.id != manifest_id]
+    assert part_rows
+    for row in part_rows:
+        assert row.to_dict()
+    return {
+        "context_id": context_id,
+        "draft_id": draft_id,
+        "parts_ref": parts_ref,
+        "manifest_id": manifest_id,
+        "part_ids": {row.id for row in part_rows},
+    }
+
+
+def _assert_certificate_scoped_transcript_cleanup(db, snapshot, *, sibling_source_ref,
+                                                   sibling_manifest_id, sibling_part_ids):
+    """Require a real Save certificate to clean only its finalized source parts."""
+    context_id, draft_id = snapshot["context_id"], snapshot["draft_id"]
+    draft_ref = db.collection("telegram_sessions").document(context_id).collection(
+        "drafts",
+    ).document(draft_id)
+    draft = draft_ref.get().to_dict()
+    assert draft and draft.get("state") == "cleaned"
+    local = draft.get("completion_certificate")
+    assert local and local.get("context_id") == context_id
+    assert local.get("draft_id") == draft_id
+    assert local.get("manifest_digest") == draft.get("manifest_digest")
+    intent_id = local.get("save_intent_id")
+    assert isinstance(intent_id, str) and intent_id
+    from core.integrations.firestore.save_intents import SAVE_INTENTS_COLLECTION
+    intent = db.collection(SAVE_INTENTS_COLLECTION).document(intent_id).get().to_dict()
+    assert intent and isinstance(intent.get("completion_certificate"), dict)
+    certificate = intent["completion_certificate"]
+    expected_origin = {
+        "context_id": context_id,
+        "draft_id": draft_id,
+        "manifest_digest": draft["manifest_digest"],
+    }
+    assert certificate["origin_binding"] == expected_origin
+    assert certificate["operation_id"] == local["operation_id"]
+    assert certificate["save_intent_id"] == intent_id
+    assert local["origin_binding"] == (
+        context_id, draft_id, draft["manifest_digest"],
+    )
+    assert certificate["receipt_ref"].startswith("index_completions/")
+    authorization = intent.get("cleanup_authorization")
+    assert authorization == {
+        "certificate_id": certificate["certificate_id"],
+        "save_intent_id": intent_id,
+        "operation_id": certificate["operation_id"],
+        "origin_binding": expected_origin,
+    }
+
+    assert sibling_source_ref.get().exists
+    sibling_parts = sibling_source_ref.collection("transcript_parts")
+    assert sibling_parts.document(sibling_manifest_id).get().to_dict()["ready"] is True
+    assert {row.id for row in sibling_parts.stream() if row.id != sibling_manifest_id} == sibling_part_ids
+    assert not snapshot["parts_ref"].document(snapshot["manifest_id"]).get().exists
+    remaining_parts = {row.id for row in snapshot["parts_ref"].stream()}
+    assert not remaining_parts
+
+
 def _message(message_id, text, *, sequence=None, audio=False):
     row = {
         "message_id": message_id,
