@@ -3118,6 +3118,7 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
 ):
     """Real Telegram downloads and Gemini transcription reach verified cleanup."""
     from google.genai import types
+    from google.cloud import firestore
     from core.integrations.firestore.outbox import get_outbox_record, task_payload
     from tests.fixtures import sdk_fakes as sdk_module
     from tests.fixtures.telegram_audio_media import AUDIO_SAMPLES, OGG_OPUS
@@ -3127,6 +3128,46 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
         firestore_fake, sdk_fakes, monkeypatch, audio_preview_enabled=False,
     )
     runtime.route_response("save")
+
+    # Start with an open 2.1.2-style audio draft, then enable the current
+    # intake path against the same store to exercise an in-place upgrade.
+    legacy_forward = {"update_id": 16620, "message": {
+        "message_id": 92, "date": 1793320010,
+        "chat": {"id": 77, "type": "private"}, "from": {"id": 7},
+        "forward_origin": {"type": "user", "sender_user": {"id": 44, "first_name": "Ada"},
+                           "date": 1793310000},
+        "voice": {"file_id": "audio-92", "mime_type": "audio/ogg"},
+    }}
+    assert asyncio.run(runtime.webhook(legacy_forward), loop_factory=_selector_loop).status_code == 200
+    legacy_ack = next(item["body"] for item in reversed(runtime.task_requests)
+                      if item["body"].get("notification_id"))
+    assert asyncio.run(runtime.deliver(legacy_ack), loop_factory=_selector_loop).status_code == 200
+    intake_context = runtime.db.collection("telegram_sessions").document("77_default")
+    legacy_draft_id = intake_context.get().to_dict()["active_draft_id"]
+    legacy_draft_ref = intake_context.collection("drafts").document(legacy_draft_id)
+    # Remove the ordering additions as well as any preview marker to match a
+    # real serialized 2.1.2 draft rather than a current draft with a flag.
+    legacy_draft_ref.update({
+        "order_version": firestore.DELETE_FIELD,
+        "audio_preview_version": firestore.DELETE_FIELD,
+    })
+    legacy_source_ref = legacy_draft_ref.collection("messages").document("92")
+    legacy_source = legacy_source_ref.get().to_dict()
+    legacy_source_removals = {
+        key: firestore.DELETE_FIELD for key in legacy_source
+        if key in {"original_order_key", "telegram_sent_at"}
+    }
+    if legacy_source_removals:
+        legacy_source_ref.update(legacy_source_removals)
+    assert "audio_preview_version" not in legacy_draft_ref.get().to_dict()
+    assert "order_version" not in legacy_draft_ref.get().to_dict()
+
+    _install_default_intake(
+        monkeypatch, runtime.db, clock=runtime.clock, audio_preview_enabled=True,
+    )
+    # The managed app keeps its first intake instance for the app lifetime.
+    # Reload it at the feature activation boundary against the same Firestore.
+    runtime.app.state.telegram_intake = None
     first_text = "\u0417\u0434\u0440\u0430\u0432\u0441\u0442\u0432\u0443\u0439\u0442\u0435 transcript / English sentence."
     second_text = "English phrase mixed with \u05e9\u05dc\u05d5\u05dd."
     first_bytes, second_bytes = OGG_OPUS, AUDIO_SAMPLES["audio/wav"]
@@ -3144,9 +3185,6 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
         candidates=[types.Candidate(content=types.Content(parts=[types.Part(
             text=json.dumps({"title": "Audio and text saved", "folder_path": ["Client"]}),
         )]))],
-    ))
-    sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
-        candidates=[types.Candidate(content=types.Content(parts=[]))],
     ))
     doc_id = "doc-audio-intake-order"
     sdk_fakes.drive.queue("files.create", response={"id": doc_id})
@@ -3181,11 +3219,14 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
 
     monkeypatch.setattr(sdk_module._Request, "execute", real_docs_boundary_roundtrip)
     runtime.get_file_responses.update({
-        "audio-91": httpx.Response(200, json={"ok": True, "result": {
-            "file_id": "audio-91", "file_path": "voice/first.ogg",
-        }}),
         "audio-92": httpx.Response(200, json={"ok": True, "result": {
-            "file_id": "audio-92", "file_path": "voice/second.ogg",
+            "file_id": "audio-92", "file_path": "voice/first.ogg",
+        }}),
+        "audio-91": httpx.Response(200, json={"ok": True, "result": {
+            "file_id": "audio-91", "file_path": "voice/second.ogg",
+        }}),
+        "audio-next-draft": httpx.Response(200, json={"ok": True, "result": {
+            "file_id": "audio-next-draft", "file_path": "voice/next.ogg",
         }}),
     })
     runtime.audio_responses.update({
@@ -3194,6 +3235,9 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
         ),
         "/file/bot123456:synthetic-token/voice/second.ogg": httpx.Response(
             200, content=second_bytes, headers={"content-type": "audio/wav"},
+        ),
+        "/file/bot123456:synthetic-token/voice/next.ogg": httpx.Response(
+            200, content=OGG_OPUS, headers={"content-type": "audio/ogg"},
         ),
     })
 
@@ -3252,18 +3296,11 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
         {"update_id": 16621, "message": {
             "message_id": 91, "date": 1793320000,
             "chat": {"id": 77, "type": "private"}, "from": {"id": 7},
-            "forward_origin": {"type": "user", "sender_user": {"id": 44, "first_name": "Ada"},
-                               "date": 1793310000},
+            "forward_origin": {"type": "user", "sender_user": {"id": 45, "first_name": "Bea"},
+                               "date": 1793310010},
             "voice": {"file_id": "audio-91", "mime_type": "audio/ogg"},
         }},
         {"update_id": 16622, "message": {
-            "message_id": 92, "date": 1793320010,
-            "chat": {"id": 77, "type": "private"}, "from": {"id": 7},
-            "forward_origin": {"type": "user", "sender_user": {"id": 45, "first_name": "Bea"},
-                               "date": 1793310010},
-            "voice": {"file_id": "audio-92", "mime_type": "audio/ogg"},
-        }},
-        {"update_id": 16623, "message": {
             "message_id": 93, "date": 1793320020,
             "chat": {"id": 77, "type": "private"}, "from": {"id": 7},
             "forward_origin": {"type": "user", "sender_user": {"id": 46, "first_name": "Cy"},
@@ -3276,10 +3313,42 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
         ack = next(item["body"] for item in reversed(runtime.task_requests)
                    if item["body"].get("notification_id"))
         assert asyncio.run(runtime.deliver(ack), loop_factory=_selector_loop).status_code == 200
+    from services.connectors.telegram.repository import TelegramRepository
+    current_repository = TelegramRepository(runtime.db, audio_preview_enabled=True)
+    refresh_tasks = [item["body"] for item in runtime.task_requests
+                     if item["body"].get("outbox_id", "").startswith("tgcard-close-")]
+    assert refresh_tasks, "the upgraded intake must schedule the managed receipt refresh"
+    for refresh_task in refresh_tasks:
+        assert asyncio.run(runtime.deliver(refresh_task),
+                           loop_factory=_selector_loop).status_code == 200
     intake_context = runtime.db.collection("telegram_sessions").document("77_default")
     intake_draft_id = intake_context.get().to_dict()["active_draft_id"]
+    assert intake_draft_id == legacy_draft_id
     intake_draft = intake_context.collection("drafts").document(intake_draft_id).get().to_dict()
-    assert intake_draft["ordered_message_ids"] == [91, 92, 93]
+    assert "audio_preview_version" not in intake_draft
+    assert "order_version" not in intake_draft
+    assert intake_draft["ordered_message_ids"] == [92, 91, 93]
+    legacy_sources = {}
+    for source_id in (91, 92):
+        source_row = intake_context.collection("drafts").document(intake_draft_id).collection(
+            "messages",
+        ).document(str(source_id)).get().to_dict()
+        legacy_sources[source_id] = source_row
+        assert "original_order_key" not in source_row
+        assert "telegram_sent_at" not in source_row
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+    legacy_preview_ids = {
+        audio_source_operation_id(
+            "77_default", intake_draft_id, source_id, source_row.get("input_epoch", 1),
+        ) for source_id, source_row in legacy_sources.items()
+    }
+    assert not [item for item in runtime.task_requests
+                if item["body"].get("operation_id") in legacy_preview_ids]
+    latest_notification_id = intake_context.get().to_dict()["latest_receipt_notification_id"]
+    latest_card = current_repository.get_notification(latest_notification_id)
+    assert latest_card["draft_id"] == legacy_draft_id
+    assert latest_card["reply_markup"]["inline_keyboard"][0][0]["text"] == "Save"
+    assert runtime.audio_requests == [], "legacy receipt refresh and intake must not start audio work"
     assert intake_context.collection("drafts").document(intake_draft_id).collection(
         "messages").document("93").get().to_dict()["text"] == "Source text follows the audios."
     save_update = {"update_id": 16624, "message": {
@@ -3338,7 +3407,7 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
     assert len(get_file_requests) == len(download_requests) == 2
     for request in get_file_requests:
         file_id = json.loads(request.content)["file_id"]
-        expected_path = {"audio-91": "/voice/first.ogg", "audio-92": "/voice/second.ogg"}[file_id]
+        expected_path = {"audio-92": "/voice/first.ogg", "audio-91": "/voice/second.ogg"}[file_id]
         assert any(item.url.path.endswith(expected_path) for item in download_requests)
     assert core["doc_id"] == doc_id
     index_task = next(item for item in runtime.task_requests if item["url"].endswith(f"/sync/doc/{doc_id}"))
@@ -3409,6 +3478,74 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
                       if method in {"sendMessage", "editMessageText"}
                       and "Saved and indexed" in payload.get("text", "")]
     assert len(final_messages) == 1
+
+    # A draft created after the upgrade opts into the preview lane and receives
+    # its own durable source task.
+    next_forward = {"update_id": 16625, "message": {
+        "message_id": 90, "date": 1793320040,
+        "chat": {"id": 77, "type": "private"}, "from": {"id": 7},
+        "forward_origin": {"type": "user", "sender_user": {"id": 47, "first_name": "Dana"},
+                           "date": 1793310040},
+        "voice": {"file_id": "audio-next-draft", "mime_type": "audio/ogg"},
+    }}
+    assert asyncio.run(runtime.webhook(next_forward), loop_factory=_selector_loop).status_code == 200
+    next_context = intake_context.get().to_dict()
+    next_draft_id = next_context["active_draft_id"]
+    assert next_draft_id != legacy_draft_id
+    next_draft = intake_context.collection("drafts").document(next_draft_id).get().to_dict()
+    assert next_draft["audio_preview_version"] == 1
+    next_source = intake_context.collection("drafts").document(next_draft_id).collection(
+        "messages",
+    ).document("90").get().to_dict()
+    next_preview_id = audio_source_operation_id(
+        "77_default", next_draft_id, 90, next_source["input_epoch"],
+    )
+    assert any(item["body"].get("operation_id") == next_preview_id
+               for item in runtime.task_requests)
+    next_notification_id = next(
+        item["body"]["notification_id"] for item in reversed(runtime.task_requests)
+        if item["body"].get("notification_id")
+        and current_repository.get_notification(item["body"]["notification_id"])
+        and current_repository.get_notification(item["body"]["notification_id"])
+        .get("draft_id") == next_draft_id
+    )
+    next_ack = next(item["body"] for item in reversed(runtime.task_requests)
+                    if item["body"].get("notification_id") == next_notification_id
+                    and item["body"].get("outbox_id", "").startswith("tgcard-send-"))
+    assert asyncio.run(runtime.deliver(next_ack),
+                       loop_factory=_selector_loop).status_code == 200
+    next_close_tasks = [item["body"] for item in runtime.task_requests
+                        if item["body"].get("notification_id") == next_notification_id
+                        and item["body"].get("outbox_id", "").startswith("tgcard-close-")]
+    assert next_close_tasks
+    for close_task in next_close_tasks:
+        assert asyncio.run(runtime.deliver(close_task),
+                           loop_factory=_selector_loop).status_code == 200
+    next_preview_task = next(item["body"] for item in runtime.task_requests
+                             if item["body"].get("operation_id") == next_preview_id)
+    next_transcript = "Addressed transcript from the newly previewed draft."
+    monkeypatch.setattr(
+        sdk_module._AsyncGeminiModels, "generate_content", original_async_generate,
+    )
+    sdk_fakes.gemini.queue("generate_content", response=types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(parts=[types.Part(
+            text=next_transcript,
+        )]))],
+    ))
+    next_preview = asyncio.run(runtime.dispatch(next_preview_task), loop_factory=_selector_loop)
+    assert next_preview.status_code == 200, next_preview.text
+    assert next_preview.json()["status"] == "completed", next_preview.json()
+    assert current_repository.read_audio_source_transcript(
+        "77_default", next_draft_id, 90, next_source["input_epoch"],
+    ) == next_transcript
+    assert any(
+        method == "sendMessage"
+        and payload.get("reply_parameters", {}).get("message_id") == 90
+        and next_transcript in payload.get("text", "")
+        for method, payload in runtime.sent
+    )
+    assert not [item for item in runtime.task_requests
+                if item["body"].get("operation_id") in legacy_preview_ids]
 
 
 def test_pending_save_survives_more_than_three_canonical_work_slices(
