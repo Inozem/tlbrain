@@ -85,6 +85,7 @@ class _ForwardPreparation:
     additional_outbox_ids: tuple[str, ...] = ()
     receipt_close_task: Any | None = None
     receipt_group_new: bool = False
+    audio_source_task: Any | None = None
 
 
 @dataclass(slots=True)
@@ -915,6 +916,7 @@ def _select_forward_draft(
     thread_id: int | None,
     topic_name: str | None,
     now: datetime,
+    audio_preview_enabled: bool = False,
 ) -> _ForwardDraft:
     """Select a collecting draft or allocate a new dialog and draft."""
     if loaded.active_ref is not None:
@@ -936,6 +938,11 @@ def _select_forward_draft(
         draft_id, dialog_number, TelegramDraftState.COLLECTING, conversation_id, now,
         order_version=TELEGRAM_RECEIVED_MESSAGE_ID_V1,
     ))
+    if audio_preview_enabled:
+        # The production intake composition opts in new drafts atomically with
+        # allocation. Direct repository callers remain compatible with drafts
+        # created before the application enabled previews.
+        draft_data["audio_preview_version"] = 1
     context.update({"chat_id": chat_id, "thread_id": thread_id,
                     "active_draft_id": draft_id, "draft_status": "collecting",
                     "next_dialog_number": dialog_number + 1, "updated_at": now})
@@ -1004,6 +1011,7 @@ def _prepare_forward_persistence(
     notification_id: str,
     outbox_id: str,
     receipt_work: _ReceiptGroupPreparation,
+    audio_source_task: Any | None = None,
 ) -> _ForwardPreparation:
     """Read message and delivery identities before creating any transaction writes."""
     source = _build_forward_source(
@@ -1022,8 +1030,9 @@ def _prepare_forward_persistence(
         receipt_work.group_ref, receipt_work.group,
         receipt_work.previous_notification_ref, receipt_work.previous_notification,
         ((*receipt_work.additional_outbox_ids, receipt_work.close_task.outbox_id)
-         if receipt_work.initial_task is not None else receipt_work.additional_outbox_ids),
-        receipt_work.close_task, receipt_work.is_new,
+         if receipt_work.initial_task is not None else receipt_work.additional_outbox_ids)
+        + ((audio_source_task[2].outbox_id,) if audio_source_task is not None else ()),
+        receipt_work.close_task, receipt_work.is_new, audio_source_task,
     )
 
 
@@ -1037,6 +1046,7 @@ def _persist_accepted_forward(
     draft: _ForwardDraft,
     context: dict[str, Any],
     source: TelegramSourceMessage,
+    audio_source_task: Any | None,
     update_id: int,
     context_id: str,
     chat_id: int,
@@ -1081,6 +1091,14 @@ def _persist_accepted_forward(
         })
         transaction.set(previous_notification_ref, previous_notification)
     source_data = _source_data(source)
+    if audio_source_task is not None:
+        source_data.update({
+            "input_epoch": 1,
+            "audio_input_state": "pending",
+            "latest_input_message_id": source.message_id,
+            "audio_processing": {"fence": 0},
+        })
+        write_prepared_outbox_record(transaction, audio_source_task)
     # Keep the acceptor identity with the logical source so later recovery
     # controls can validate the original submitter without consulting whichever
     # receipt group happens to be open at callback time.
@@ -1305,6 +1323,7 @@ class _TelegramIntakeMixin:
                 context_id=context_id, update_id=update_id,
                 chat_id=chat_id, thread_id=thread_id,
                 topic_name=topic_name, now=now,
+                audio_preview_enabled=bool(getattr(self, "audio_preview_enabled", False)),
             )
             message_ref = _document_ref(
                 self.client,
@@ -1312,6 +1331,21 @@ class _TelegramIntakeMixin:
             )
             if message_ref.get(transaction=transaction).exists:
                 raise ValueError("message ID already exists in the active draft")
+            audio_source_task = None
+            if draft.data.get("audio_preview_version") == 1 and message.get("audio_file_id"):
+                from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+
+                input_epoch = 1
+                operation_id = audio_source_operation_id(
+                    context_id, draft.draft_id, message_id, input_epoch,
+                )
+                source_outbox_id = "tg-preview-source-" + operation_id.removeprefix("tgaudio-")
+                audio_source_task = prepare_outbox_record_in_transaction(
+                    self.client, transaction, source_outbox_id,
+                    target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+                    generation=input_epoch, schedule_at=now, now=now,
+                    operation_id=operation_id, context_id=context_id,
+                )
             receipt_work = _prepare_receipt_group(
                 self.client, transaction, context_id=context_id,
                 context=loaded.data, draft=draft, update_id=update_id,
@@ -1336,12 +1370,14 @@ class _TelegramIntakeMixin:
                 original_date=original_date, transport_timestamp=transport_timestamp, now=now,
                 notification_id=notification_id, outbox_id=outbox_id,
                 receipt_work=receipt_work,
+                audio_source_task=audio_source_task,
             )
             return _persist_accepted_forward(
                 transaction, receipt_ref=receipt_ref, context_ref=context_ref,
                 message_ref=prepared.message_ref,
                 notification_ref=prepared.notification_ref,
                 draft=draft, context=loaded.data, source=prepared.source,
+                audio_source_task=prepared.audio_source_task,
                 update_id=update_id, context_id=context_id,
                 chat_id=chat_id, thread_id=thread_id, topic_name=topic_name,
                 intake_sequence=intake_sequence, message_id=message_id, now=now,

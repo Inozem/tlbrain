@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -75,7 +76,7 @@ def _default_intake() -> Any:
 
     client = get_client()
     return TelegramIntake(
-        repository=TelegramRepository(client=client),
+        repository=TelegramRepository(client=client, audio_preview_enabled=True),
         publisher=_DurableOutboxPublisher(client),
         allowed_user_ids=_allowed_user_ids(),
     )
@@ -702,10 +703,17 @@ def create_app(
             if record.outbox_id.startswith(("tgaudioforward-", "tgaudioforwardlocal-")):
                 return await _dispatch_audio_recovery_forward(app, record)
             if (app.state.telegram_managed_runtime
-                    and record.outbox_id.startswith("tg-preview-source-")):
-                numbered_preview = await _dispatch_numbered_retry_preview(app, payload, record)
-                if numbered_preview is not None:
-                    return numbered_preview
+                    and (record.outbox_id.startswith("tg-preview-source-")
+                         or record.outbox_id.startswith("tgaudiocheck-")
+                         or record.outbox_id.startswith("tgaudiorestart-"))):
+                preview_result = await _dispatch_default_audio_preview(app, payload, record)
+                if preview_result is not None:
+                    return preview_result
+                if record.outbox_id.startswith(("tg-preview-source-", "tgaudiorestart-")):
+                    numbered_preview = await _dispatch_numbered_retry_preview(app, payload, record)
+                    if numbered_preview is not None:
+                        return numbered_preview
+                    return {"status": "stale"}
             publisher = app.state.telegram_notification_publisher
             task_notification = None
             if record.notification_id:
@@ -832,7 +840,41 @@ def create_app(
                 now = publisher.clock()
                 if isinstance(deadline, datetime) and deadline > now:
                     return JSONResponse({"error": "Receipt close not due"}, status_code=503)
-            result = await publisher.publish(payload["notification_id"])
+            retry_action_id = None
+            if record.outbox_id.startswith("tgpreviewretry-"):
+                from services.connectors.telegram.repository._notifications.preview import (
+                    _preview_retry_action_doc_id,
+                )
+                notification = await _offload_sync(
+                    publisher.repository.get_notification, payload["notification_id"],
+                )
+                action_id = (notification.get("preview_authorized_retry_action_id")
+                             if isinstance(notification, Mapping) else None)
+                expected_outbox_id = (
+                    "tgpreviewretry-" + hashlib.sha256(
+                        f"{action_id}:{payload['notification_id']}".encode(),
+                    ).hexdigest()
+                    if isinstance(action_id, str) else None
+                )
+                action_ref = (publisher.repository.client.collection(
+                    "telegram_audio_preview_actions",
+                ).document(_preview_retry_action_doc_id(action_id))
+                    if isinstance(action_id, str) else None)
+                action_snapshot = (await _offload_sync(action_ref.get)
+                                   if action_ref is not None else None)
+                action = (action_snapshot.to_dict() or {}
+                          if action_snapshot is not None and action_snapshot.exists else {})
+                if (expected_outbox_id != record.outbox_id
+                        or payload["notification_id"] not in action.get("notification_ids", ())
+                        or action.get("context_id") != record.context_id):
+                    return JSONResponse({"error": "Invalid preview retry task"}, status_code=400)
+                retry_action_id = action_id
+            if retry_action_id is not None:
+                result = await publisher.publish_audio_preview_part(
+                    payload["notification_id"], retry_action_id=retry_action_id,
+                )
+            else:
+                result = await publisher.publish(payload["notification_id"])
         except (ValueError, KeyError):
             return JSONResponse({"error": "Invalid task"}, status_code=400)
         except Exception:
@@ -843,6 +885,13 @@ def create_app(
             return {"status": "superseded"}
         if result not in {"delivered", "failed", "delivery_unknown", "not_found"}:
             return JSONResponse({"error": "Notification delivery pending"}, status_code=503)
+        if retry_action_id is not None:
+            context = await _offload_sync(
+                publisher.repository.get_context, record.context_id,
+            )
+            receipt_id = context.get("latest_receipt_notification_id") if isinstance(context, Mapping) else None
+            if isinstance(receipt_id, str):
+                await _publish_save_card_best_effort(publisher, receipt_id)
         return {"status": result}
 
     return app
@@ -864,13 +913,18 @@ async def _handle_save_callback(app: FastAPI, intake: Any, update: Any) -> None:
     """Acknowledge a typed Save and run card edit alongside durable task dispatch."""
     callback = update.get("callback_query") if isinstance(update, dict) else None
     query_id = callback.get("id") if isinstance(callback, dict) else None
+    is_preview_retry = (
+        isinstance(callback, Mapping) and isinstance(callback.get("data"), str)
+        and callback["data"].startswith("rp:")
+    )
     try:
         result = await _offload_sync(intake.handle_callback, update)
     except Exception:
         _publisher, telegram_client = await _callback_telegram_runtime(app)
         await _answer_save_callback(
             telegram_client, query_id,
-            "Could not confirm Save. Check the card before trying again.",
+            ("Could not confirm the preview retry. Check the card before trying again."
+             if is_preview_retry else "Could not confirm Save. Check the card before trying again."),
         )
         raise
 
@@ -878,7 +932,9 @@ async def _handle_save_callback(app: FastAPI, intake: Any, update: Any) -> None:
     accepted = bool(getattr(result, "accepted", False))
     await _answer_save_callback(
         telegram_client, query_id,
-        "Save accepted." if accepted else "This Save button is no longer available.",
+        (("Preview retry accepted." if accepted
+          else "This preview retry button is no longer available.") if is_preview_retry
+         else ("Save accepted." if accepted else "This Save button is no longer available.")),
     )
 
     publications = []
@@ -1096,6 +1152,86 @@ async def _dispatch_numbered_retry_preview(
     result = await worker.handle_task(preview_payload)
     if result.retryable:
         return JSONResponse({"error": "Audio recovery preview pending"}, status_code=503)
+    return {"status": result.status}
+
+
+async def _dispatch_default_audio_preview(
+    app: FastAPI, payload: Mapping[str, Any], record: Any,
+) -> dict[str, Any] | JSONResponse | None:
+    """Resolve and run only a canonical version-1 source task or lease check."""
+    from core.integrations.firestore.client import get_client
+    from services.connectors.telegram.repository import TelegramRepository
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+
+    repository = TelegramRepository(get_client())
+    worker_task = dict(payload)
+    if record.outbox_id.startswith("tgaudiocheck-"):
+        check = await _offload_sync(repository.get_audio_lease_check, record.outbox_id)
+        if (not isinstance(check, Mapping) or check.get("context_id") != record.context_id
+                or check.get("outbox_id") != record.outbox_id):
+            return {"status": "stale"}
+    else:
+        if not isinstance(record.operation_id, str):
+            return None
+        context = await _offload_sync(repository.get_context, record.context_id)
+        draft_id = context.get("active_draft_id") if isinstance(context, Mapping) else None
+        if not isinstance(draft_id, str):
+            return None
+        draft = await _offload_sync(repository.get_draft, record.context_id, draft_id)
+        if (not isinstance(draft, Mapping) or draft.get("audio_preview_version") != 1
+                or draft.get("state") != "collecting"):
+            return None
+        messages = await _offload_sync(repository.list_messages, record.context_id, draft_id)
+        resolved = None
+        source = next((row for row in messages
+                       if type(row.get("message_id")) is int
+                       and type(row.get("input_epoch")) is int
+                       and row.get("audio_file_id")
+                       and (not record.outbox_id.startswith("tgaudiorestart-")
+                            or ((row.get("audio_recovery_restart") or {}).get("outbox_id")
+                                == record.outbox_id))
+                       and audio_source_operation_id(
+                           record.context_id, draft_id, row["message_id"],
+                           row["input_epoch"],
+                       ) == record.operation_id), None)
+        if source is not None:
+            resolved = (draft_id, source["message_id"], source["input_epoch"])
+        if resolved is None:
+            return None
+        worker_task.update({
+            "draft_id": resolved[0], "source_id": resolved[1],
+            "input_epoch": resolved[2],
+        })
+
+    publisher = app.state.telegram_notification_publisher
+    if publisher is None:
+        publisher = await _offload_sync(_notification_runtime)
+        app.state.telegram_notification_publisher = publisher
+    telegram_client = app.state.telegram_client or getattr(publisher, "client", None)
+    if telegram_client is None:
+        return JSONResponse({"error": "Audio preview unavailable"}, status_code=503)
+    app.state.telegram_client = telegram_client
+    worker = getattr(app.state, "telegram_audio_preview_runtime", None)
+    if (worker is None
+            or getattr(getattr(worker, "repository", None), "client", None) is not repository.client
+            or getattr(worker, "telegram_client", None) is not telegram_client):
+        from services.connectors.telegram.runtime.runtime import build_default_audio_preview_runtime
+
+        worker = build_default_audio_preview_runtime(
+            repository=repository, telegram_client=telegram_client,
+            outbox_publisher=_DurableOutboxPublisher(repository.client),
+            clock=publisher.clock,
+        )
+        app.state.telegram_audio_preview_runtime = worker
+    if app.state.telegram_audio_recovery_local_input is None:
+        app.state.telegram_audio_recovery_local_input = worker
+    result = await worker.handle_task(worker_task)
+    if result.retryable:
+        return JSONResponse({"error": "Audio preview pending"}, status_code=503)
+    context = await _offload_sync(repository.get_context, record.context_id)
+    receipt_id = context.get("latest_receipt_notification_id") if isinstance(context, Mapping) else None
+    if isinstance(receipt_id, str):
+        await _publish_save_card_best_effort(publisher, receipt_id)
     return {"status": result.status}
 
 

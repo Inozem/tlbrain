@@ -33,6 +33,7 @@ def _transport_timestamp(message: Mapping[str, Any]) -> int | None:
 
 
 _SAVE_CALLBACK = re.compile(r"^s:([A-Za-z0-9_-]{1,48})$")
+_PREVIEW_RETRY_CALLBACK = re.compile(r"^rp:([A-Za-z0-9_-]{1,48})$")
 _AUDIO_RECOVERY_CALLBACK = re.compile(r"^ar:([A-Za-z0-9_-]{1,64})$")
 
 
@@ -267,6 +268,26 @@ class TelegramIntake:
             )
         if recovery_only:
             return None
+        preview_retry_match = (
+            _PREVIEW_RETRY_CALLBACK.fullmatch(data)
+            if isinstance(data, str) and len(data.encode("utf-8")) <= 64 else None
+        )
+        if preview_retry_match is not None:
+            message_id = _integer(message.get("message_id"))
+            message_date = _integer(message.get("date"))
+            raw_thread = message.get("message_thread_id")
+            if (message_id is None or message_id <= 0 or message_date is None or message_date <= 0
+                    or (raw_thread is not None and type(raw_thread) is not int)
+                    or (type(raw_thread) is int and raw_thread < 0)):
+                return None
+            thread_id = normalize_thread_id(raw_thread)
+            if raw_thread not in (None, 0) and thread_id is None:
+                return None
+            return self.repository.accept_receipt_preview_retry_callback(
+                update_id, chat_id=chat_id, user_id=user_id, thread_id=thread_id,
+                message_id=message_id, control_token=preview_retry_match.group(1),
+                now=self.clock(),
+            )
         match = (_SAVE_CALLBACK.fullmatch(data)
                  if isinstance(data, str) and len(data.encode("utf-8")) <= 64 else None)
         if match is None:

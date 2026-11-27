@@ -44,6 +44,21 @@ _UNCERTAIN_ROUTE_REPLY = "I could not determine what you want me to do. Please c
 _LOGGER = logging.getLogger(__name__)
 
 
+def build_default_audio_preview_runtime(
+    *, repository: Any, telegram_client: Any, outbox_publisher: Any = None,
+    clock: Any = None,
+) -> Any:
+    """Compose the source-scoped audio worker used by protected dispatch tasks."""
+    from core.integrations.gemini.client import make_client
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+
+    return TelegramAudioPreviewRuntime(
+        repository=repository, telegram_client=telegram_client,
+        gemini_client_factory=make_client, clock=clock,
+        outbox_publisher=outbox_publisher,
+    )
+
+
 class _AcceptedDraftContextInvalid(ValueError):
     """Mark definitive failures in an accepted draft's immutable source manifest."""
 

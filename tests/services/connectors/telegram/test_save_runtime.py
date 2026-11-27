@@ -612,6 +612,25 @@ def test_default_worker_terminalizes_three_metadata_failures_once(
     clock = FakeClock()
     db = firestore_fake.client_class()
     monkeypatch.setattr("core.integrations.firestore.client.get_client", lambda: db)
+    real_datetime = datetime
+
+    class ControlledDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = clock.value
+            return value if tz is None else value.astimezone(tz)
+
+    monkeypatch.setattr("services.connectors.telegram.intake.datetime", ControlledDateTime)
+    _install_default_intake(monkeypatch, db, clock=clock, audio_preview_enabled=False)
+    from services.connectors.telegram.app import main as telegram_main
+    original_notification_runtime = telegram_main._notification_runtime
+
+    def build_clocked_notification_runtime():
+        publisher = original_notification_runtime()
+        publisher.clock = clock
+        return publisher
+
+    monkeypatch.setattr(telegram_main, "_notification_runtime", build_clocked_notification_runtime)
     monkeypatch.setattr("services.connectors.telegram.app.main._allowed_user_ids", lambda: {7})
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:synthetic-token")
     monkeypatch.setenv("TELEGRAM_CONTROL_QUEUE", "pytest-telegram-control-queue")
@@ -845,6 +864,7 @@ def test_default_app_numbered_retry_saves_failed_dialog_without_replacing_newer_
     clock = FakeClock()
     db = firestore_fake.client_class()
     monkeypatch.setattr("core.integrations.firestore.client.get_client", lambda: db)
+    _install_default_intake(monkeypatch, db, clock=clock, audio_preview_enabled=False)
     monkeypatch.setattr("services.connectors.telegram.app.main._allowed_user_ids", lambda: {7})
     for key, value in {
         "TELEGRAM_BOT_TOKEN": "123456:synthetic-token",
@@ -1977,9 +1997,28 @@ def test_retry_stage_part_write_rejects_allocation_cleanup_race(firestore_fake, 
     assert not parts.document("manifest").get().exists
 
 
+def _install_default_intake(monkeypatch, db, *, clock, audio_preview_enabled=False):
+    """Select a deliberate legacy/new intake composition for an app test."""
+    from services.connectors.telegram.app import main as telegram_main
+    from services.connectors.telegram.intake import TelegramIntake
+    from services.connectors.telegram.repository import TelegramRepository
+
+    monkeypatch.setattr(
+        telegram_main, "_default_intake",
+        lambda: TelegramIntake(
+            repository=TelegramRepository(
+                client=db, audio_preview_enabled=audio_preview_enabled,
+            ),
+            publisher=telegram_main._DurableOutboxPublisher(db),
+            allowed_user_ids={7}, clock=clock,
+        ),
+    )
+
+
 def _default_telegram_runtime_harness(firestore_fake, sdk_fakes, monkeypatch, *,
-                                      heartbeat_interval_seconds=None):
-    """Build the real default Telegram queue app with only external boundaries faked."""
+                                      heartbeat_interval_seconds=None,
+                                      audio_preview_enabled=False):
+    """Build the real default queue app with external boundaries faked."""
     from google.genai import types
     from tests.fixtures.telegram_audio_media import OGG_OPUS
     from services.connectors.telegram.app.main import create_app
@@ -2109,6 +2148,12 @@ def _default_telegram_runtime_harness(firestore_fake, sdk_fakes, monkeypatch, *,
         ), timeout=timeout)
 
     monkeypatch.setattr(TelegramClient, "__init__", telegram_client_init)
+    # Allow one explicit legacy composition for regression cases that exercise
+    # the pre-preview Save-time audio path.
+    _install_default_intake(
+        monkeypatch, db, clock=clock,
+        audio_preview_enabled=audio_preview_enabled,
+    )
     upsert_folder("pytest-synthetic-root", "Root", None, db)
     upsert_folder("folder-client", "Client", "pytest-synthetic-root", db)
     app = create_app(
@@ -2919,7 +2964,10 @@ def test_default_worker_saves_two_real_audio_transcripts_in_intake_order(
     from tests.fixtures import sdk_fakes as sdk_module
     from tests.fixtures.telegram_audio_media import AUDIO_SAMPLES, OGG_OPUS
 
-    runtime = _default_telegram_runtime_harness(firestore_fake, sdk_fakes, monkeypatch)
+    # This test protects the old Save-time audio path for a versionless draft.
+    runtime = _default_telegram_runtime_harness(
+        firestore_fake, sdk_fakes, monkeypatch, audio_preview_enabled=False,
+    )
     runtime.route_response("save")
     first_text = "\u0417\u0434\u0440\u0430\u0432\u0441\u0442\u0432\u0443\u0439\u0442\u0435 transcript / English sentence."
     second_text = "English phrase mixed with \u05e9\u05dc\u05d5\u05dd."

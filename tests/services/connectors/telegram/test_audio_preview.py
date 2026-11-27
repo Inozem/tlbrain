@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import threading
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -55,7 +55,6 @@ class _PreviewSystem:
         from services.connectors.telegram.client import TelegramClient
         from services.connectors.telegram.intake import TelegramIntake
         from services.connectors.telegram.repository import TelegramRepository
-        import services.connectors.telegram.repository._intake as intake_repository
         from tests.fixtures.telegram_audio_media import OGG_OPUS
 
         self.db = firestore_fake.client_class()
@@ -86,85 +85,6 @@ class _PreviewSystem:
             "OIDC_SERVICE_ACCOUNT_EMAIL": TASK_IDENTITY,
         }.items():
             monkeypatch.setenv(key, value)
-
-        select_forward_draft = intake_repository._select_forward_draft
-
-        def select_opted_in_draft(*args, **kwargs):
-            draft = select_forward_draft(*args, **kwargs)
-            if draft.is_new:
-                draft.data["audio_preview_version"] = 1
-            return draft
-
-        monkeypatch.setattr(intake_repository, "_select_forward_draft", select_opted_in_draft)
-
-        from core.integrations.firestore.outbox import (
-            OutboxTargetKind, prepare_outbox_record_in_transaction,
-            write_prepared_outbox_record,
-        )
-        from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
-        from services.connectors.telegram.models import TelegramSourceMessage
-
-        @dataclass(frozen=True, slots=True)
-        class PreviewSourceMessage(TelegramSourceMessage):
-            input_epoch: int | None = None
-            audio_input_state: str | None = None
-            latest_input_message_id: int | None = None
-            audio_processing: dict[str, Any] | None = None
-
-        prepared_source_tasks = {}
-        prepare_receipt_group = intake_repository._prepare_receipt_group
-
-        def prepare_preview_outbox_before_receipt_writes(client, transaction, **kwargs):
-            draft = kwargs["draft"]
-            prepared_source_tasks.pop(id(transaction), None)
-            source_task = None
-            if draft.data.get("audio_preview_version") == 1:
-                source_id, epoch = kwargs.get("source_message_id"), 1
-                operation_id = audio_source_operation_id(
-                    kwargs["context_id"], draft.draft_id, source_id, epoch,
-                )
-                outbox_id = "tg-preview-source-" + operation_id.removeprefix("tgaudio-")
-                source_task = prepare_outbox_record_in_transaction(
-                    client, transaction, outbox_id,
-                    target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
-                    generation=epoch, schedule_at=kwargs["now"], now=kwargs["now"],
-                    operation_id=operation_id, context_id=kwargs["context_id"],
-                )
-            receipt_work = prepare_receipt_group(client, transaction, **kwargs)
-            if source_task is not None:
-                prepared_source_tasks[id(transaction)] = source_task
-            return receipt_work
-
-        monkeypatch.setattr(
-            intake_repository, "_prepare_receipt_group", prepare_preview_outbox_before_receipt_writes,
-        )
-        prepare_forward_persistence = intake_repository._prepare_forward_persistence
-
-        def prepare_preview_source_work(*args, **kwargs):
-            prepared = prepare_forward_persistence(*args, **kwargs)
-            draft = args[2]
-            source = prepared.source
-            source_task = prepared_source_tasks.pop(id(args[1]), None)
-            if (source_task is None or draft.data.get("audio_preview_version") != 1
-                    or not source.audio_file_id):
-                return prepared
-            epoch = 1
-            write_prepared_outbox_record(args[1], source_task)
-            projected_source = PreviewSourceMessage(
-                **asdict(source), input_epoch=epoch, audio_input_state="pending",
-                latest_input_message_id=source.message_id,
-                audio_processing={"fence": 0},
-            )
-            return replace(
-                prepared, source=projected_source,
-                additional_outbox_ids=(
-                    *prepared.additional_outbox_ids, source_task[2].outbox_id,
-                ),
-            )
-
-        monkeypatch.setattr(
-            intake_repository, "_prepare_forward_persistence", prepare_preview_source_work,
-        )
 
         def telegram_transport(request: httpx.Request) -> httpx.Response:
             path = request.url.path
@@ -205,7 +125,7 @@ class _PreviewSystem:
             lambda **kwargs: self.tasks.append(kwargs),
         )
 
-        self.repository = TelegramRepository(self.db)
+        self.repository = TelegramRepository(self.db, audio_preview_enabled=True)
         from services.connectors.telegram.app import main as telegram_main
         original_first_ack_state = telegram_main._first_ack_state
 
@@ -232,118 +152,8 @@ class _PreviewSystem:
             publisher=self.publisher,
             allowed_user_ids={7}, clock=self.clock,
         )
-        self._install_preview_retry_composition(monkeypatch)
         self.notification_publisher = _notification_runtime()
         self.notification_publisher.clock = self.clock
-        self._bind_retry_delivery_authority()
-
-    def _install_preview_retry_composition(self, monkeypatch) -> None:
-        """Route Retry preview through the real callback reservation and durable tasks."""
-        from core.integrations.firestore.outbox import create_outbox_record, OutboxTargetKind
-        from services.connectors.telegram.repository._notifications.preview import (
-            _preview_retry_action_doc_id,
-        )
-
-        original_callback = self.intake.handle_callback
-
-        def accept_preview_retry(update):
-            callback = update.get("callback_query") if isinstance(update, dict) else None
-            message = callback.get("message") if isinstance(callback, dict) else None
-            data = callback.get("data") if isinstance(callback, dict) else None
-            if isinstance(data, str) and data.startswith("rp:") and isinstance(message, dict):
-                chat = message.get("chat") or {}
-                actor = callback.get("from") or {}
-                token = data[3:]
-                context_id = f"{chat.get('id')}_{message.get('message_thread_id', 0) or 0}"
-                control = (self.db.collection("telegram_sessions").document(context_id)
-                           .collection("receipt_controls").document(token).get().to_dict() or {})
-                if control.get("action") == "preview_retry":
-                    result = self.repository.accept_receipt_preview_retry_callback(
-                        update["update_id"], chat_id=chat["id"], user_id=actor["id"],
-                        thread_id=message.get("message_thread_id"),
-                        message_id=message["message_id"], control_token=token, now=self.clock(),
-                    )
-                    self.retry_result = result
-                    if result.accepted:
-                        action_id = result.operation_id
-                        action = (self.db.collection("telegram_audio_preview_actions")
-                                  .document(_preview_retry_action_doc_id(action_id)).get().to_dict() or {})
-                        for notification_id in action.get("notification_ids", []):
-                            notification = self.repository.get_notification(notification_id) or {}
-                            if (notification.get("preview_authorized_retry_action_id") != action_id
-                                    or notification.get("message_id") is not None):
-                                continue
-                            outbox_id = "tgpreviewretry-" + hashlib.sha256(
-                                f"{action_id}:{notification_id}".encode(),
-                            ).hexdigest()
-                            create_outbox_record(
-                                self.db, outbox_id, target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
-                                generation=1, schedule_at=self.clock(), now=self.clock(),
-                                context_id=result.context_id, notification_id=notification_id,
-                            )
-                            self.publisher.publish(outbox_id)
-                    return result
-            return original_callback(update)
-
-        monkeypatch.setattr(self.intake, "handle_callback", accept_preview_retry)
-
-    def _bind_retry_delivery_authority(self) -> None:
-        """Use persisted action authority on the real protected delivery route."""
-        publisher = self.notification_publisher
-        original_publish = publisher.publish
-        original_publish_part = publisher.publish_audio_preview_part
-        active = set()
-
-        async def publish_with_reserved_retry(notification_id, **kwargs):
-            if notification_id in active:
-                return await original_publish(notification_id, **kwargs)
-            notification = self.repository.get_notification(notification_id) or {}
-            action_id = notification.get("preview_authorized_retry_action_id")
-            outbox_id = self.active_delivery_outbox_id
-            expected_outbox_id = (
-                "tgpreviewretry-" + hashlib.sha256(
-                    f"{action_id}:{notification_id}".encode(),
-                ).hexdigest()
-                if isinstance(action_id, str) else None
-            )
-            outbox = self._get_outbox_record(self.db, outbox_id) if isinstance(outbox_id, str) else None
-            action_row = None
-            if (isinstance(action_id, str) and outbox_id == expected_outbox_id
-                    and outbox is not None and outbox.notification_id == notification_id
-                    and outbox.context_id == notification.get("context_id")):
-                from services.connectors.telegram.repository._notifications.preview import (
-                    _preview_retry_action_doc_id,
-                )
-                action_row = (self.db.collection("telegram_audio_preview_actions")
-                              .document(_preview_retry_action_doc_id(action_id)).get().to_dict())
-            authorized = (
-                isinstance(action_row, dict)
-                and action_row.get("action_id") == action_id
-                and action_row.get("context_id") == notification.get("context_id")
-                and notification_id in action_row.get("notification_ids", [])
-                and getattr(getattr(outbox, "target_kind", None), "value", None)
-                == "telegram_dispatch"
-                and notification.get("preview_authorized_retry_action_id") == action_id
-            )
-            if (authorized and notification.get("preview_part") is True
-                    and notification.get("message_id") is None
-            ):
-                active.add(notification_id)
-                try:
-                    disposition = await original_publish_part(
-                        notification_id, retry_action_id=action_id,
-                    )
-                finally:
-                    active.remove(notification_id)
-                context = (self.db.collection("telegram_sessions")
-                           .document(notification["context_id"]).get().to_dict() or {})
-                card_id = context.get("latest_receipt_notification_id")
-                if isinstance(card_id, str):
-                    await original_publish(card_id)
-                return disposition
-            return await original_publish(notification_id, **kwargs)
-
-        publisher.publish = publish_with_reserved_retry
 
     def add_worker_app(self):
         from services.connectors.telegram.app.main import create_app
@@ -409,6 +219,18 @@ class _PreviewSystem:
             notification_publisher=self.notification_publisher,
             oidc_verifier=lambda _token: SimpleNamespace(authorized=True),
             audio_recovery_local_input=adapter,
+            telegram_enabled=True,
+        )
+        self.apps.append(app)
+        return app
+
+    def add_default_runtime_app(self):
+        """Compose the normal managed app, including its default intake factory."""
+        from services.connectors.telegram.app.main import create_app
+        app = create_app(
+            webhook_secret=WEBHOOK_SECRET,
+            notification_publisher=self.notification_publisher,
+            oidc_verifier=lambda _token: SimpleNamespace(authorized=True),
             telegram_enabled=True,
         )
         self.apps.append(app)
@@ -688,7 +510,7 @@ def _assert_no_pre_save_analysis(system: _PreviewSystem, expected_audio_calls: i
 def test_webhook_and_receipt_are_real_before_preview_work_is_required(
     firestore_fake, sdk_fakes, monkeypatch,
 ):
-    """An opted-in accepted source gets a durable task after real receipt delivery."""
+    """A new accepted source gets a durable task after real receipt delivery."""
     system = _PreviewSystem(
         firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
     )
@@ -738,6 +560,53 @@ def test_webhook_and_receipt_are_real_before_preview_work_is_required(
     assert len(dispatch_attempts) == 1
     assert dispatch_attempts[0] == system._record_payload(source_task["outbox_id"])
     assert system.audio_requests
+    _assert_no_pre_save_analysis(system, expected_audio_calls=1)
+
+
+@pytest.mark.offline
+def test_default_app_runs_durable_preview_source_after_ack_without_webhook_replay(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """Default ingress persists preview work and managed dispatch honors its ack barrier."""
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    app = system.add_default_runtime_app()
+    intake = system.webhook(app, _forward(92, 1002, kind="audio", file_id="audio-92"))
+    assert intake.status_code == 200
+    context_id, draft_id = _accepted_draft(system, [92])
+    draft = system.repository.get_draft(context_id, draft_id)
+    source = next(row for row in system.repository.list_messages(context_id, draft_id)
+                  if row["message_id"] == 92)
+    assert draft["audio_preview_version"] == 1
+    assert source["input_epoch"] == 1 and source["audio_input_state"] == "pending"
+    source_task = system.source_task(92)
+    assert source_task is not None
+
+    # The task can arrive before its acknowledgement, but must not start input.
+    early = asyncio.run(system.post(app, "/internal/dispatch", source_task))
+    assert early.status_code == 503
+    assert system.audio_requests == []
+
+    ack_task = next(item["body"] for item in system.tasks
+                    if item["body"].get("notification_id")
+                    and system.repository.get_notification(item["body"]["notification_id"])
+                    .get("draft_id") == draft_id)
+    ack = system.deliver(ack_task["outbox_id"], app)
+    assert ack.status_code == 200, ack.text
+    _queue_transcript(sdk_fakes, "Default runtime transcript")
+    completed = asyncio.run(system.post(app, "/internal/dispatch", source_task))
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    assert _assert_transcript(system.repository, context_id, draft_id, 92) == (
+        "Default runtime transcript"
+    )
+    assert [item[0] for item in system.audio_requests] == ["getFile", "download"]
+
+    # A restart/replay reads the committed text and does not redownload audio.
+    replay = asyncio.run(system.post(app, "/internal/dispatch", source_task))
+    assert replay.status_code == 200, replay.text
+    assert len(system.audio_requests) == 2
     _assert_no_pre_save_analysis(system, expected_audio_calls=1)
 
 

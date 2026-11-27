@@ -41,8 +41,9 @@ class TelegramRepository(
 ):
     """Own Firestore transactions for durable Telegram intake state."""
 
-    def __init__(self, client: Any | None = None) -> None:
+    def __init__(self, client: Any | None = None, *, audio_preview_enabled: bool = False) -> None:
         self.client = client if client is not None else get_client()
+        self.audio_preview_enabled = bool(audio_preview_enabled)
 
 
 __all__ = [

@@ -2130,6 +2130,17 @@ class _TelegramCommandMixin:
                 return TelegramIntakeResult(False, context_id)
 
             action_id = control_token
+            retry_outboxes = []
+            for part_notification_id in preview["retry_notification_ids"]:
+                outbox_id = "tgpreviewretry-" + hashlib.sha256(
+                    f"{action_id}:{part_notification_id}".encode(),
+                ).hexdigest()
+                retry_outboxes.append(prepare_outbox_record_in_transaction(
+                    self.client, transaction, outbox_id,
+                    target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+                    generation=1, schedule_at=now, now=now,
+                    context_id=context_id, notification_id=part_notification_id,
+                ))
             reservation = self.reserve_audio_preview_retry_action_in_transaction(
                 transaction, action_id=action_id, context_id=context_id,
                 draft_id=draft_id,
@@ -2143,6 +2154,8 @@ class _TelegramCommandMixin:
                     "composition_sha256": preview.get("composition_sha256"),
                 },
             )
+            for prepared_outbox in retry_outboxes:
+                write_prepared_outbox_record(transaction, prepared_outbox)
             revision = _integer(row.get("revision", 1), "revision", minimum=1) + 1
             row.update({
                 "body": f"Dialog #{row.get('dialog_number')}: Retrying audio preview...",
@@ -2166,12 +2179,14 @@ class _TelegramCommandMixin:
                 "message_id": message_id, "operation_id": action_id,
                 "action_id": action_id,
                 "notification_ids": reservation["notification_ids"],
+                "additional_outbox_ids": [item[2].outbox_id for item in retry_outboxes],
                 "created_at": now,
             })
             return TelegramIntakeResult(
                 True, context_id, draft_id=draft_id,
                 dialog_number=row.get("dialog_number"), message_id=message_id,
                 notification_id=notification_id, operation_id=action_id,
+                additional_outbox_ids=tuple(item[2].outbox_id for item in retry_outboxes),
             )
 
         return _txn(self.client.transaction(max_attempts=5))

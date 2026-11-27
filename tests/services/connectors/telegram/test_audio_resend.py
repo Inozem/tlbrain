@@ -95,9 +95,10 @@ def _drain_new_durable_work(
         assert not immediate, "bounded drainage left immediate recovery work unprocessed"
 
 
-def _recovery_app(system: _PreviewSystem):
-    """Exercise the opt-in T021 worker through the authenticated dispatch route."""
-    return system.add_worker_app()
+def _recovery_app(system: _PreviewSystem, *, default_runtime: bool = False):
+    """Use the default T028 runtime when selected, otherwise T021's injected worker."""
+    return (system.add_default_runtime_app() if default_runtime
+            else system.add_worker_app())
 
 
 def _accept_mixed_sources(system: _PreviewSystem, app) -> tuple[str, str]:
@@ -343,7 +344,7 @@ def test_expired_lease_before_input_start_requeues_one_first_download(
 ):
     """A lease-only crash repeats the same epoch's first download without prompting."""
     system = _system(firestore_fake, sdk_fakes, monkeypatch)
-    app = _recovery_app(system)
+    app = _recovery_app(system, default_runtime=True)
     context_id, draft_id = _accept_mixed_sources(system, app)
     lease = system.repository.claim_audio_source_work(
         context_id, draft_id, 102, 1, owner="stopped-before-input", now=system.clock(),
@@ -1012,7 +1013,7 @@ def test_manual_recovery_reply_reuses_source_epoch_and_original_position(
 ):
     """A reply to a confirmed recovery prompt replaces the carrier once."""
     system = _system(firestore_fake, sdk_fakes, monkeypatch)
-    app = _recovery_app(system)
+    app = _recovery_app(system, default_runtime=True)
     context_id, draft_id = _accept_mixed_sources(system, app)
     _expire_started_input(system, app, context_id, draft_id)
     _prompt, prompt_id = _send_message_for_source(system, 102)
@@ -1054,7 +1055,7 @@ def test_retry_transcription_keeps_middle_voice_position_and_does_not_start_twic
 ):
     """Retry is source-bound and a redelivered click starts one new generation."""
     system = _system(firestore_fake, sdk_fakes, monkeypatch)
-    worker_app = system.add_worker_app()
+    worker_app = system.add_default_runtime_app()
     updates = (
         _forward(301, 1301, kind="text", text="A", date=NOW_TIMESTAMP),
         _forward(302, 1302, kind="audio", file_id="retry-local-audio", date=NOW_TIMESTAMP),
