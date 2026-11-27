@@ -1549,6 +1549,7 @@ def test_audio_persistence_error_preserves_checkpoint_without_failure_checkpoint
 def test_malformed_gemini_file_reference_fails_without_precommit_cleanup():
     class MalformedFiles(_Files):
         async def upload(self, *, file, config=None):
+            self.upload_sources.append(file)
             self.uploaded.append((b"synthetic", "audio/ogg", SimpleNamespace(name="files/known", uri=None)))
             return self.uploaded[-1][2]
 

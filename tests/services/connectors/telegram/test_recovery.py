@@ -1035,6 +1035,29 @@ def test_numbered_retry_of_legacy_audio_failure_prompts_recovery_without_creatin
     assert dispatched.status_code == 200, dispatched.text
     assert dispatched.json()["status"] in {"processed", "noop"}
 
+    # Replay the canonical source task for the cached legacy sibling. It has
+    # verified inline text but no new transcript-delivery outbox, so the exact
+    # numbered-retry fence must still publish its preview without audio work.
+    from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+    cached_source = sibling_ref.get().to_dict()
+    cached_epoch = cached_source["input_epoch"]
+    cached_operation_id = audio_source_operation_id(
+        context_id, draft_id, sibling_id, cached_epoch,
+    )
+    cached_record = next(
+        record for snapshot in client.collection(OUTBOX_COLLECTION).stream()
+        if (record := get_outbox_record(client, snapshot.id)) is not None
+        and record.operation_id == cached_operation_id
+        and record.notification_id is None
+    )
+    cached_delivery = _run(post_task(task_payload(cached_record)))
+    assert cached_delivery.status_code == 200, cached_delivery.text
+    assert any(
+        method == "sendMessage"
+        and json.loads(payload).get("text") == "committed sibling transcript"
+        for method, payload in sent
+    )
+
     # These checks precede the first intentional red. The committed transcript
     # is not re-read, recognized, or used to create a document; only the missing
     # original carrier reaches Telegram, and its identity/order/time stay fixed.

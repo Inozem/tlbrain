@@ -705,7 +705,8 @@ def create_app(
             if (app.state.telegram_managed_runtime
                     and (record.outbox_id.startswith("tg-preview-source-")
                          or record.outbox_id.startswith("tgaudiocheck-")
-                         or record.outbox_id.startswith("tgaudiorestart-"))):
+                         or record.outbox_id.startswith("tgaudiorestart-")
+                         or record.outbox_id.startswith("tgaudiodelivery-"))):
                 preview_result = await _dispatch_default_audio_preview(app, payload, record)
                 if preview_result is not None:
                     return preview_result
@@ -1158,7 +1159,7 @@ async def _dispatch_numbered_retry_preview(
 async def _dispatch_default_audio_preview(
     app: FastAPI, payload: Mapping[str, Any], record: Any,
 ) -> dict[str, Any] | JSONResponse | None:
-    """Resolve and run only a canonical version-1 source task or lease check."""
+    """Resolve and run canonical source, transcript-delivery, or lease tasks."""
     from core.integrations.firestore.client import get_client
     from services.connectors.telegram.repository import TelegramRepository
     from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
@@ -1169,6 +1170,17 @@ async def _dispatch_default_audio_preview(
         check = await _offload_sync(repository.get_audio_lease_check, record.outbox_id)
         if (not isinstance(check, Mapping) or check.get("context_id") != record.context_id
                 or check.get("outbox_id") != record.outbox_id):
+            return {"status": "stale"}
+    elif record.outbox_id.startswith("tgaudiodelivery-"):
+        from services.connectors.telegram.repository._audio_preview import PREVIEW_DELIVERIES
+        if (record.operation_id is not None or record.notification_id is not None):
+            return JSONResponse({"error": "Invalid audio delivery task"}, status_code=400)
+        companion = await _offload_sync(
+            repository.client.collection(PREVIEW_DELIVERIES).document(record.outbox_id).get,
+        )
+        metadata = companion.to_dict() or {} if companion.exists else {}
+        if (metadata.get("outbox_id") != record.outbox_id
+                or metadata.get("context_id") != record.context_id):
             return {"status": "stale"}
     else:
         if not isinstance(record.operation_id, str):
@@ -1223,7 +1235,8 @@ async def _dispatch_default_audio_preview(
             clock=publisher.clock,
         )
         app.state.telegram_audio_preview_runtime = worker
-    if app.state.telegram_audio_recovery_local_input is None:
+    if (app.state.telegram_audio_recovery_local_input is None
+            and not record.outbox_id.startswith("tgaudiodelivery-")):
         app.state.telegram_audio_recovery_local_input = worker
     result = await worker.handle_task(worker_task)
     if result.retryable:

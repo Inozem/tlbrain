@@ -1321,9 +1321,14 @@ class _TelegramAudioPreviewMixin:
 
     def mark_audio_input_started(
         self, lease: TelegramAudioSourceLease, *, now: datetime,
+        local_input_instance: str | None = None,
     ) -> bool:
         """Record first input use separately from claiming a source lease."""
         now = _aware(now, "now")
+        if (local_input_instance is not None
+                and (not isinstance(local_input_instance, str)
+                     or not local_input_instance or len(local_input_instance) > 200)):
+            raise ValueError("local_input_instance must be an opaque nonempty string or None")
         _, source_ref = _source_refs(self.client, lease.context_id, lease.draft_id, lease.source_id)
         slot_ref = _slot_ref(self.client, lease.slot_id)
 
@@ -1342,9 +1347,15 @@ class _TelegramAudioPreviewMixin:
             ):
                 return False
             if source.get("input_started_epoch") == lease.input_epoch:
+                if (local_input_instance is not None
+                        and source.get("local_input_instance") != local_input_instance):
+                    source["local_input_instance"] = local_input_instance
+                    transaction.set(source_ref, source)
                 return True
             source["input_started_epoch"] = lease.input_epoch
             source["input_started_at"] = now
+            if local_input_instance is not None:
+                source["local_input_instance"] = local_input_instance
             transaction.set(source_ref, source)
             return True
 

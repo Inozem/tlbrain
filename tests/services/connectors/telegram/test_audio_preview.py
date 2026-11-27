@@ -260,7 +260,9 @@ class _PreviewSystem:
                 or not isinstance(payload.get("context_id"), str)
                 or (not isinstance(payload.get("operation_id"), str)
                     and not (isinstance(payload.get("outbox_id"), str)
-                             and payload["outbox_id"].startswith("tgaudiocheck-")))):
+                             and payload["outbox_id"].startswith((
+                                 "tgaudiocheck-", "tgaudiodelivery-",
+                             ))))):
             return None
         record = get_outbox_record(self.db, payload.get("outbox_id"))
         if (record is None or record.target_kind is not OutboxTargetKind.TELEGRAM_DISPATCH
@@ -280,6 +282,14 @@ class _PreviewSystem:
             if (not isinstance(draft, dict) or draft.get("audio_preview_version") != 1
                     or not isinstance(source, dict)
                     or source.get("input_epoch") != check.get("input_epoch")):
+                return None
+            return payload
+        if record.operation_id is None and record.outbox_id.startswith("tgaudiodelivery-"):
+            from services.connectors.telegram.repository._audio_preview import PREVIEW_DELIVERIES
+            companion = (self.db.collection(PREVIEW_DELIVERIES)
+                         .document(record.outbox_id).get().to_dict() or {})
+            if (companion.get("outbox_id") != record.outbox_id
+                    or companion.get("context_id") != record.context_id):
                 return None
             return payload
         if record.operation_id is None:
@@ -1344,6 +1354,107 @@ def test_preview_runtime_reuses_named_check_after_enqueue_failure_without_input(
     source = system.repository.list_messages(context_id, draft_id)[0]
     assert source.get("input_started_at") is None
     assert not system.audio_requests
+
+
+@pytest.mark.offline
+def test_committed_audio_delivery_outbox_replays_without_audio_or_duplicate_reply(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    """The transcript's canonical outbox replays only its bound preview delivery."""
+    from core.integrations.firestore.outbox import get_outbox_record, task_payload
+    from services.connectors.telegram.client import TelegramClient
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    app = system.add_default_runtime_app()
+    message_id = 3091
+    assert system.webhook(app, _forward(
+        message_id, 13091, kind="audio", file_id="audio-delivery-outbox",
+    )).status_code == 200
+    context_id, draft_id = _accepted_draft(system, [message_id])
+    system.drain_deliveries()
+    transcript = "single committed transcript reply"
+    _queue_transcript(sdk_fakes, transcript)
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+
+    original_ready = TelegramAudioPreviewRuntime._publish_ready_previews
+    fail_inline_once = True
+
+    async def leave_inline_delivery_pending(worker, *args, **kwargs):
+        nonlocal fail_inline_once
+        if fail_inline_once:
+            fail_inline_once = False
+            raise RuntimeError("synthetic inline delivery interruption")
+        return await original_ready(worker, *args, **kwargs)
+
+    monkeypatch.setattr(
+        TelegramAudioPreviewRuntime, "_publish_ready_previews", leave_inline_delivery_pending,
+    )
+    release_attempts = []
+
+    from services.connectors.telegram.repository import TelegramRepository
+
+    def fail_source_lease_release(_repository, _lease, *, now):
+        release_attempts.append(now)
+        raise RuntimeError("synthetic transient lease release failure")
+
+    monkeypatch.setattr(
+        TelegramRepository, "release_audio_source_work", fail_source_lease_release,
+    )
+
+    cleanup_calls = []
+    original_cleanup = TelegramClient.cleanup_download
+
+    async def record_cleanup(client, download):
+        cleanup_calls.append(download)
+        return await original_cleanup(client, download)
+
+    monkeypatch.setattr(TelegramClient, "cleanup_download", record_cleanup)
+    source_response = system.dispatch_source(message_id, app)
+    assert source_response.status_code == 503, source_response.text
+    assert "pending" in source_response.text.lower()
+    source = next(row for row in system.repository.list_messages(context_id, draft_id)
+                  if row.get("message_id") == message_id)
+    delivery_id = source.get("transcription_delivery_outbox_id")
+    assert isinstance(delivery_id, str) and delivery_id.startswith("tgaudiodelivery-")
+    delivery_record = get_outbox_record(system.db, delivery_id)
+    assert delivery_record is not None
+    delivery_task = task_payload(delivery_record)
+    assert delivery_task["context_id"] == context_id
+    assert delivery_task["generation"] == source["input_epoch"]
+    assert delivery_record.operation_id is None and delivery_record.notification_id is None
+    emitted_tasks = [task["body"] for task in system.tasks
+                     if task.get("body", {}).get("outbox_id") == delivery_id]
+    assert emitted_tasks == [delivery_task]
+    assert len(release_attempts) == 1
+    assert len(cleanup_calls) == 1
+    monkeypatch.setattr(TelegramAudioPreviewRuntime, "_publish_ready_previews", original_ready)
+
+    first = asyncio.run(system.post(app, "/internal/dispatch", delivery_task))
+    assert first.status_code == 200, first.text
+    replies = list(system.replies_to(message_id))
+    assert [row["text"] for row in replies] == [transcript]
+    downloads = list(system.audio_requests)
+    gemini_calls = [event for event in sdk_fakes.trace
+                    if event.get("boundary") == "gemini"
+                    and event.get("operation") == "generate_content"
+                    and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"]
+    assert len(cleanup_calls) == 1
+    assert len(downloads) == 2
+    assert len(gemini_calls) == 1
+
+    replay = asyncio.run(system.post(app, "/internal/dispatch", delivery_task))
+    assert replay.status_code == 200, replay.text
+    assert system.audio_requests == downloads
+    assert len(cleanup_calls) == 1
+    assert len([
+        event for event in sdk_fakes.trace
+        if event.get("boundary") == "gemini"
+        and event.get("operation") == "generate_content"
+        and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"
+    ]) == 1
+    assert system.replies_to(message_id) == replies
 
 
 @pytest.mark.offline

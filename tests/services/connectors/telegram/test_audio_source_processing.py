@@ -93,10 +93,13 @@ def test_source_claim_schedules_metadata_only_check_without_marking_input_starte
         "rpc_deadline_at": lease.rpc_deadline_at,
     }
     assert repo.is_audio_source_work_current(lease, now=NOW)
-    assert repo.mark_audio_input_started(lease, now=NOW + timedelta(seconds=1))
+    assert repo.mark_audio_input_started(
+        lease, now=NOW + timedelta(seconds=1), local_input_instance="worker-incarnation-1",
+    )
     assert repo.mark_audio_input_started(lease, now=NOW + timedelta(seconds=2))
     source = _source(client, "42_default", "draft-1", 101)
     assert source["input_started_at"] == NOW + timedelta(seconds=1)
+    assert source["local_input_instance"] == "worker-incarnation-1"
 
 
 def test_global_admission_has_two_slots_across_contexts_and_waiting_is_not_an_attempt(

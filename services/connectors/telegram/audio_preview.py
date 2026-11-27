@@ -269,6 +269,9 @@ class TelegramAudioPreviewRuntime:
     async def handle_task(self, task: Mapping[str, Any]) -> TelegramAudioPreviewResult:
         """Process the exact source named by a durable Telegram dispatch task."""
         if isinstance(task, Mapping) and isinstance(task.get("outbox_id"), str):
+            delivery_result = await self._handle_transcript_delivery(task)
+            if delivery_result is not None:
+                return delivery_result
             check_result = await self._handle_audio_lease_check(task)
             if check_result is not None:
                 return check_result
@@ -280,6 +283,7 @@ class TelegramAudioPreviewRuntime:
             self.repository.read_audio_source_transcript,
             context_id, draft_id, source_id, input_epoch,
         )
+
         if result is None:
             processing = source.get("audio_processing")
             processing = processing if isinstance(processing, Mapping) else {}
@@ -302,6 +306,109 @@ class TelegramAudioPreviewRuntime:
                     "input_started_pending", outbox_id, retryable=True,
                 )
             return await self._process_source(work)
+        return await self._publish_committed_source(
+            (context_id, draft_id, source_id, input_epoch, outbox_id),
+        )
+
+    async def _handle_transcript_delivery(
+        self, task: Mapping[str, Any],
+    ) -> TelegramAudioPreviewResult | None:
+        """Validate and execute the exact metadata-only commit delivery outbox."""
+        outbox_id = task.get("outbox_id")
+        if not isinstance(outbox_id, str) or not outbox_id.startswith("tgaudiodelivery-"):
+            return None
+        from core.integrations.firestore.outbox import (
+            OutboxTargetKind, PAYLOAD_SCHEMA_VERSION, get_outbox_record, task_payload,
+        )
+        from services.connectors.telegram.repository._audio_preview import (
+            PREVIEW_DELIVERIES, _transcript_delivery_id,
+        )
+
+        record = await _storage_call(get_outbox_record, self.repository.client, outbox_id)
+        if record is None:
+            return TelegramAudioPreviewResult("invalid_delivery_task", outbox_id)
+        canonical = task_payload(record)
+        if (set(task) != set(canonical)
+                or any(task.get(name) != value for name, value in canonical.items())
+                or task.get("schema_version") != PAYLOAD_SCHEMA_VERSION
+                or task.get("target_kind") != OutboxTargetKind.TELEGRAM_DISPATCH.value
+                or record.target_kind is not OutboxTargetKind.TELEGRAM_DISPATCH
+                or record.context_id is None or record.operation_id is not None
+                or record.notification_id is not None):
+            return TelegramAudioPreviewResult("invalid_delivery_task", outbox_id)
+
+        companion_snapshot = await _storage_call(
+            self.repository.client.collection(PREVIEW_DELIVERIES).document(outbox_id).get,
+        )
+        companion = companion_snapshot.to_dict() or {} if companion_snapshot.exists else {}
+        context_id = companion.get("context_id")
+        draft_id = companion.get("draft_id")
+        source_id = companion.get("source_id")
+        epoch = companion.get("input_epoch")
+        digest = companion.get("transcript_sha256")
+        carrier_id = companion.get("accepted_audio_message_id")
+        expected_companion = {
+            "outbox_id": outbox_id, "context_id": context_id,
+            "draft_id": draft_id, "source_id": source_id,
+            "input_epoch": epoch, "transcript_sha256": digest,
+            "accepted_audio_message_id": carrier_id,
+        }
+        if (companion != expected_companion
+                or not isinstance(context_id, str) or not context_id
+                or context_id != record.context_id
+                or not isinstance(draft_id, str) or not draft_id
+                or type(source_id) is not int or source_id < 1
+                or type(epoch) is not int or epoch < 1
+                or type(carrier_id) is not int or carrier_id < 1
+                or not isinstance(digest, str) or len(digest) != 64
+                or outbox_id != _transcript_delivery_id(
+                    context_id, draft_id, source_id, epoch, digest, carrier_id,
+                )
+                or record.generation != epoch):
+            return TelegramAudioPreviewResult("invalid_delivery_task", outbox_id)
+
+        draft = await _storage_call(self.repository.get_draft, context_id, draft_id)
+        from services.connectors.telegram.repository._audio_preview import (
+            _numbered_retry_preview_is_current,
+        )
+        numbered_recovery = bool(
+            isinstance(draft, Mapping)
+            and _numbered_retry_preview_is_current(
+                draft, context_id=context_id, draft_id=draft_id,
+            )
+        )
+        if (not isinstance(draft, Mapping) or draft.get("draft_id") != draft_id
+                or source_id not in draft.get("ordered_message_ids", ())
+                or not ((draft.get("audio_preview_version") == 1
+                         and draft.get("state") == "collecting")
+                        or numbered_recovery)):
+            return TelegramAudioPreviewResult("stale_delivery", outbox_id)
+        messages = await _storage_call(self.repository.list_messages, context_id, draft_id)
+        source = next((row for row in messages
+                       if isinstance(row, Mapping) and row.get("message_id") == source_id), None)
+        if not isinstance(source, Mapping) or source.get("input_epoch") != epoch:
+            return TelegramAudioPreviewResult("stale_delivery", outbox_id)
+        text = await _storage_call(
+            self.repository.read_audio_source_transcript,
+            context_id, draft_id, source_id, epoch,
+        )
+        manifest = source.get("transcription_response_manifest")
+        if (not isinstance(text, str)
+                or source.get("transcription_delivery_outbox_id") != outbox_id
+                or source.get("transcription_digest") != digest
+                or source.get("audio_input_state") != "transcribed"
+                or source.get("transcription_state") != "completed"
+                or not isinstance(manifest, Mapping)
+                or manifest.get("accepted_audio_message_id") != carrier_id
+                or hashlib.sha256(text.encode("utf-8")).hexdigest() != digest
+                or dict(manifest) != prepare_transcript_manifest(
+                    text, context_id=context_id, draft_id=draft_id,
+                    source_id=source_id, input_epoch=epoch,
+                    accepted_audio_message_id=carrier_id,
+                    original_time_label=manifest.get("original_time_label"),
+                ).to_dict()):
+            return TelegramAudioPreviewResult("stale_delivery", outbox_id)
+
         blocked = await self._publish_ready_previews(context_id, draft_id)
         return TelegramAudioPreviewResult(
             "waiting_for_preview_order" if blocked else "completed",
@@ -349,8 +456,12 @@ class TelegramAudioPreviewRuntime:
                 return TelegramAudioPreviewResult("recovery_enqueue_pending", outbox_id, retryable=True)
         status = result.get("status", "stale") if isinstance(result, Mapping) else "stale"
         if status == "transcript_ready":
-            await self._publish_ready_previews(
+            delivery = await self._publish_committed_source((
                 metadata.get("context_id"), metadata.get("draft_id"),
+                metadata.get("source_id"), metadata.get("input_epoch"), outbox_id,
+            ))
+            return TelegramAudioPreviewResult(
+                "transcript_ready", outbox_id, retryable=delivery.retryable,
             )
         if status == "terminal_failure":
             await self._ensure_terminal_failure_request(
@@ -511,10 +622,65 @@ class TelegramAudioPreviewRuntime:
     async def _publish_committed_source(
         self, work: tuple[Any, ...], *, active_lease: _SourceExecution | None = None,
     ) -> TelegramAudioPreviewResult:
-        context_id, draft_id, _source_id, _epoch, outbox_id = work[:5]
-        blocked = await self._publish_ready_previews(
-            context_id, draft_id, active_lease=active_lease,
-        )
+        context_id, draft_id, source_id, epoch, outbox_id = work[:5]
+        source = next((row for row in await _storage_call(
+            self.repository.list_messages, context_id, draft_id,
+        ) if isinstance(row, Mapping) and row.get("message_id") == source_id), None)
+        if not isinstance(source, Mapping) or source.get("input_epoch") != epoch:
+            return TelegramAudioPreviewResult("stale_delivery", outbox_id)
+        delivery_id = source.get("transcription_delivery_outbox_id")
+        if not isinstance(delivery_id, str) or not delivery_id.startswith("tgaudiodelivery-"):
+            # Frozen legacy recovery can contain verified cached text without
+            # a new commit outbox. Keep that exact authorized path intact.
+            draft = await _storage_call(self.repository.get_draft, context_id, draft_id)
+            from services.connectors.telegram.repository._audio_preview import (
+                _numbered_retry_preview_is_current,
+            )
+            if (isinstance(draft, Mapping) and draft.get("draft_id") == draft_id
+                    and source_id in draft.get("ordered_message_ids", ())
+                    and _numbered_retry_preview_is_current(
+                        draft, context_id=context_id, draft_id=draft_id,
+                    )):
+                blocked = await self._publish_ready_previews(context_id, draft_id)
+                return TelegramAudioPreviewResult(
+                    "waiting_for_preview_order" if blocked else "completed",
+                    outbox_id, retryable=blocked,
+                )
+            return TelegramAudioPreviewResult("stale_delivery", outbox_id)
+        async def enqueue_delivery() -> bool:
+            publisher = self.outbox_publisher
+            if publisher is None:
+                from services.connectors.telegram.app.main import _DurableOutboxPublisher
+                publisher = _DurableOutboxPublisher(self.repository.client)
+            await _storage_call(publisher.publish, delivery_id)
+            return True
+
+        # Keep the durable handoff independent from a slow Telegram send or
+        # cleanup. Inline delivery still advances receipts and Save readiness
+        # in this request; the committed outbox handles interruption/replay.
+        enqueue_task = asyncio.create_task(enqueue_delivery())
+        try:
+            blocked = await self._publish_ready_previews(
+                context_id, draft_id, active_lease=active_lease,
+            )
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(enqueue_task)
+            except Exception:
+                logger.warning("Telegram audio transcript delivery enqueue was not confirmed")
+            raise
+        except Exception:
+            try:
+                await asyncio.shield(enqueue_task)
+            except Exception:
+                logger.warning("Telegram audio transcript delivery enqueue was not confirmed")
+            logger.warning("Telegram committed transcript preview delivery will be retried")
+            return TelegramAudioPreviewResult("preview_delivery_pending", outbox_id, retryable=True)
+        try:
+            await asyncio.shield(enqueue_task)
+        except Exception:
+            logger.warning("Telegram audio transcript delivery enqueue was not confirmed")
+            return TelegramAudioPreviewResult("delivery_enqueue_pending", outbox_id, retryable=True)
         return TelegramAudioPreviewResult(
             "waiting_for_preview_order" if blocked else "completed",
             outbox_id, retryable=blocked,
@@ -625,7 +791,6 @@ class TelegramAudioPreviewRuntime:
                     return fallback
             return prepared
         execution, transcriber = prepared
-        context_id, draft_id = work[:2]
         outbox_id = work[4]
         heartbeat = asyncio.create_task(self._renew_source_work(execution))
         blocked = False
@@ -641,25 +806,33 @@ class TelegramAudioPreviewRuntime:
                 return failure
             release_lease = True
             if execution.commit_result is TelegramAudioTranscriptCommitResult.NEW:
-                cleanup = asyncio.create_task(self._cleanup_resources(execution.cleanup_resources))
-                delivery_task = asyncio.create_task(self._publish_ready_previews(
-                    context_id, draft_id, active_lease=execution,
-                ))
-                results = await asyncio.gather(cleanup, delivery_task, return_exceptions=True)
+                # Move ownership out of the process retry cache immediately;
+                # this invocation keeps its own references for cleanup.
                 self._forget_local_audio_input(execution)
-                blocked = True if isinstance(results[1], BaseException) else bool(results[1])
-            else:
-                blocked = await self._publish_ready_previews(
-                    context_id, draft_id, active_lease=execution,
-                )
+                cleanup_resources = dict(execution.cleanup_resources)
         finally:
             execution.stop_heartbeat.set()
             await heartbeat
             if release_lease:
-                await _storage_call(
-                    self.repository.release_audio_source_work,
-                    execution.lease, now=self.clock(),
-                )
+                try:
+                    await _storage_call(
+                        self.repository.release_audio_source_work,
+                        execution.lease, now=self.clock(),
+                    )
+                except Exception:
+                    # The exact lease expiry/check route recovers admission.
+                    logger.warning("Telegram audio source lease release was not confirmed")
+
+        if execution.commit_result is TelegramAudioTranscriptCommitResult.NEW:
+            cleanup = asyncio.create_task(self._cleanup_resources(cleanup_resources))
+            delivery_task = asyncio.create_task(self._publish_committed_source(work[:5]))
+            results = await asyncio.gather(cleanup, delivery_task, return_exceptions=True)
+            blocked = (True if isinstance(results[1], BaseException)
+                       else bool(results[1].retryable))
+        else:
+            # EXISTING and reconciled commits may have lost their write
+            # acknowledgement. Repair delivery without deleting resources.
+            blocked = (await self._publish_committed_source(work[:5])).retryable
 
         return TelegramAudioPreviewResult(
             "waiting_for_preview_order" if blocked else "completed",
@@ -818,6 +991,7 @@ class TelegramAudioPreviewRuntime:
         await _storage_call(self._assert_source_current, execution)
         if not await _storage_call(
             self.repository.mark_audio_input_started, execution.lease, now=self.clock(),
+            local_input_instance=execution.lease.owner,
         ):
             raise UnknownOutcome("Telegram audio source lease changed before input use")
         text = await transcriber._transcribe_message(execution.accepted_message)
@@ -1040,6 +1214,16 @@ class TelegramAudioPreviewRuntime:
                 if isinstance(notification_id, str):
                     disposition = await delivery.publish(notification_id)
                     blocked = disposition != "delivered"
+        context = await _storage_call(self.repository.get_context, context_id)
+        receipt_id = (context.get("latest_receipt_notification_id")
+                     if isinstance(context, Mapping) else None)
+        if isinstance(receipt_id, str):
+            # Preview receipts are separate from the source reply. Refresh the
+            # current Save card as soon as all committed part outcomes are known.
+            try:
+                await delivery.publish(receipt_id)
+            except Exception:
+                logger.info("Telegram audio preview receipt refresh was not confirmed")
         return blocked
 
     async def _read_preview_snapshot(
@@ -1188,27 +1372,18 @@ class TelegramAudioPreviewRuntime:
                 logger.warning("Telegram preview resource cleanup did not complete")
 
     async def _cleanup_one(self, kind: str, resource: Any) -> bool:
-        for attempt in range(3):
-            try:
-                if kind == "telegram":
-                    await _storage_call(self.telegram_client.cleanup_download, resource)
-                elif kind == "local":
-                    await _storage_call(resource.close)
-                elif kind == "gemini":
-                    client, name = resource
-                    await _storage_call(client.aio.files.delete, name=name)
-                else:
-                    return True
-                return True
-            except FileNotFoundError:
-                return True
-            except Exception as error:
-                if _is_not_found(error):
-                    return True
-                if attempt == 2:
-                    logger.warning("Telegram preview resource cleanup exhausted its attempts")
-                    return False
-        return False
+        from services.connectors.telegram.audio import TelegramAudioTranscriber
+
+        if kind == "telegram":
+            delete = lambda: _storage_call(self.telegram_client.cleanup_download, resource)
+        elif kind == "local":
+            delete = lambda: _storage_call(resource.close)
+        elif kind == "gemini":
+            client, name = resource
+            delete = lambda: _storage_call(client.aio.files.delete, name=name)
+        else:
+            return True
+        return await TelegramAudioTranscriber._cleanup_copy("Telegram preview", delete)
 
 
 def _original_time_label(source: Mapping[str, Any]) -> str | None:
@@ -1278,18 +1453,6 @@ def _preview_retryable(error: BaseException) -> bool:
     if isinstance(error, TelegramAPIError) and error.category in {"authorization", "not_found", "size"}:
         return False
     return _provider_error_retryable(error)
-
-
-def _is_not_found(error: BaseException) -> bool:
-    if isinstance(error, FileNotFoundError):
-        return True
-    response = getattr(error, "response", None)
-    status = getattr(response, "status_code", None)
-    if status is None:
-        status = getattr(error, "status_code", getattr(error, "code", None))
-    if hasattr(status, "value"):
-        status = status.value
-    return type(status) is int and status == 404
 
 
 __all__ = [

@@ -187,6 +187,18 @@ def _accepts_keyword(function: Any, keyword: str) -> bool:
     )
 
 
+def _is_confirmed_missing_resource(error: Exception) -> bool:
+    """Recognize only explicit provider/Telegram absence responses."""
+    if isinstance(error, TelegramAPIError):
+        return error.category == "not_found"
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if status is None:
+        status = getattr(error, "status_code", getattr(error, "code", None))
+    if hasattr(status, "value"):
+        status = status.value
+    return type(status) is int and status == 404
+
+
 class TelegramAudioTranscriber:
     """Transcribe audio messages, checkpoint each source, then analyze once."""
 
@@ -329,15 +341,29 @@ class TelegramAudioTranscriber:
         message_id: int,
     ) -> str:
         """Transcribe one audio message and persist its transcript checkpoint."""
-        transcript = await self._transcribe_message(message)
-        if self.context_id is None:
-            await _await_if_needed(self.repository.checkpoint_transcription(
-                draft_id, message_id, transcript,
-            ))
+        checkpointed = False
+
+        async def checkpoint(text: str) -> None:
+            nonlocal checkpointed
+            if self.context_id is None:
+                await _await_if_needed(self.repository.checkpoint_transcription(
+                    draft_id, message_id, text,
+                ))
+            else:
+                await _await_if_needed(self.repository.checkpoint_transcription(
+                    self.context_id, draft_id, message_id, text,
+                ))
+            checkpointed = True
+
+        transcribe = self._transcribe_message
+        if _accepts_keyword(transcribe, "on_transcript"):
+            transcript = await transcribe(message, on_transcript=checkpoint)
         else:
-            await _await_if_needed(self.repository.checkpoint_transcription(
-                self.context_id, draft_id, message_id, transcript,
-            ))
+            # Preserve small injected transcriber fakes used by legacy callers.
+            transcript = await transcribe(message)
+            await checkpoint(transcript)
+        if not checkpointed:
+            raise RuntimeError("transcription checkpoint was not confirmed")
         return transcript
 
     async def _transcribe_governed_stage(
@@ -431,7 +457,9 @@ class TelegramAudioTranscriber:
         except Exception:
             logger.warning("Telegram transcription failure checkpoint failed")
 
-    async def _transcribe_message(self, message: Any) -> str:
+    async def _transcribe_message(
+        self, message: Any, *, on_transcript: Callable[[str], Any] | None = None,
+    ) -> str:
         file_id = _get(message, "audio_file_id")
         if not isinstance(file_id, str) or not file_id:
             raise TelegramAudioInputError("Audio message has no Telegram file ID")
@@ -440,6 +468,7 @@ class TelegramAudioTranscriber:
         client = None
         remote_name = None
         temporary_file = None
+        checkpointed = False
         try:
             download = self.cached_download
             if download is None:
@@ -539,7 +568,11 @@ class TelegramAudioTranscriber:
                 part = types.Part(file_data=types.FileData(file_uri=uri, mime_type=provider_mime))
 
             await self._assert_current()
-            return await transcribe_part(client, part)
+            transcript = await transcribe_part(client, part)
+            if on_transcript is not None:
+                await _await_if_needed(on_transcript(transcript))
+                checkpointed = True
+            return transcript
         finally:
             if self.defer_cleanup:
                 if temporary_file is not None:
@@ -549,18 +582,33 @@ class TelegramAudioTranscriber:
                 if download is not None:
                     await self._record_cleanup_resource("telegram", download)
             else:
-                if temporary_file is not None:
-                    temporary_file.close()
-            if not self.defer_cleanup and client is not None and remote_name:
-                try:
-                    await client.aio.files.delete(name=remote_name)
-                except Exception:
-                    logger.warning("Gemini temporary audio cleanup failed")
-            if not self.defer_cleanup and download is not None:
-                try:
-                    await self.telegram_client.cleanup_download(download)
-                except Exception:
-                    logger.warning("Telegram temporary audio cleanup failed")
+                if checkpointed and temporary_file is not None:
+                    await self._cleanup_copy("local", temporary_file.close)
+            if not self.defer_cleanup and checkpointed and client is not None and remote_name:
+                await self._cleanup_copy(
+                    "Gemini", lambda: client.aio.files.delete(name=remote_name),
+                )
+            if not self.defer_cleanup and checkpointed and download is not None:
+                await self._cleanup_copy(
+                    "Telegram", lambda: self.telegram_client.cleanup_download(download),
+                )
+
+    @staticmethod
+    async def _cleanup_copy(label: str, delete: Callable[[], Any]) -> bool:
+        """Make one deletion attempt and at most two in-request retries."""
+        for attempt in range(3):
+            try:
+                await _await_if_needed(delete())
+                return True
+            except FileNotFoundError:
+                return True
+            except Exception as error:
+                if _is_confirmed_missing_resource(error):
+                    return True
+                if attempt == 2:
+                    logger.warning("%s temporary audio cleanup exhausted its attempts", label)
+                    return False
+        return False
 
     async def _record_cleanup_resource(self, kind: str, resource: Any) -> None:
         if self.on_cleanup_resource is not None:
