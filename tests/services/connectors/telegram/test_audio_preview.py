@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
+from tests.fixtures.sdk_fakes import is_audio_generation_trace
 
 
 BOT_TOKEN = "123456:synthetic-preview-token"
@@ -596,12 +597,11 @@ def _assert_no_pre_save_analysis(system: _PreviewSystem, expected_audio_calls: i
               and event.get("operation") == "generate_content"]
     assert len(gemini) == expected_audio_calls
     for event in gemini:
+        assert is_audio_generation_trace(event)
         arguments = event["arguments"]
-        assert arguments["model"] == "gemini-3.5-transcribe"
+        assert arguments["model"] == "gemini-3.5-flash-lite"
         assert arguments["contents"].inline_data is not None
-        audio_config = arguments["config"].audio_transcription_config
-        assert audio_config.mode == "VERBATIM"
-        assert audio_config.language_codes == []
+        assert arguments["config"].system_instruction
     assert not [event for event in events if event.get("boundary") in {"drive", "docs", "qdrant"}]
     assert not [row for row in system.tasks if row.get("body", {}).get("target_kind")
                 in {"dialog_operation", "vector_sync", "index_dispatch"}]
@@ -845,11 +845,9 @@ def test_same_group_out_of_order_webhooks_wait_for_canonical_audio_reply_order(
         and not row.get("body", {}).get("notification_id")
     )
     audio_requests_before_save = list(system.audio_requests)
-    audio_recognition_before_save = len([event for event in sdk_fakes.trace
-                                        if event.get("boundary") == "gemini"
-                                        and event.get("operation") == "generate_content"
-                                        and event.get("arguments", {}).get("model")
-                                        == "gemini-3.5-transcribe"])
+    audio_recognition_before_save = len([
+        event for event in sdk_fakes.trace if is_audio_generation_trace(event)
+    ])
     from services.connectors.telegram.app import main as telegram_main
     from types import SimpleNamespace
     managed_app = telegram_main.create_app(
@@ -935,10 +933,7 @@ def test_same_group_out_of_order_webhooks_wait_for_canonical_audio_reply_order(
     assert len([event for event in sdk_fakes.trace
                 if event["boundary"] == "drive" and event["operation"] == "files.create"]) == 1
     assert system.audio_requests == audio_requests_before_save
-    assert (len([event for event in sdk_fakes.trace
-                 if event.get("boundary") == "gemini"
-                 and event.get("operation") == "generate_content"
-                 and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"])
+    assert (len([event for event in sdk_fakes.trace if is_audio_generation_trace(event)])
             == audio_recognition_before_save)
 
 
@@ -1436,10 +1431,7 @@ def test_committed_audio_delivery_outbox_replays_without_audio_or_duplicate_repl
     replies = list(system.replies_to(message_id))
     assert [row["text"] for row in replies] == [transcript]
     downloads = list(system.audio_requests)
-    gemini_calls = [event for event in sdk_fakes.trace
-                    if event.get("boundary") == "gemini"
-                    and event.get("operation") == "generate_content"
-                    and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"]
+    gemini_calls = [event for event in sdk_fakes.trace if is_audio_generation_trace(event)]
     assert len(cleanup_calls) == 1
     assert len(downloads) == 2
     assert len(gemini_calls) == 1
@@ -1448,12 +1440,7 @@ def test_committed_audio_delivery_outbox_replays_without_audio_or_duplicate_repl
     assert replay.status_code == 200, replay.text
     assert system.audio_requests == downloads
     assert len(cleanup_calls) == 1
-    assert len([
-        event for event in sdk_fakes.trace
-        if event.get("boundary") == "gemini"
-        and event.get("operation") == "generate_content"
-        and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"
-    ]) == 1
+    assert len([event for event in sdk_fakes.trace if is_audio_generation_trace(event)]) == 1
     assert system.replies_to(message_id) == replies
 
 
@@ -1897,10 +1884,7 @@ def test_lost_download_before_transcript_requests_addressed_resend_after_app_res
     lost = next(row for row in repository.list_messages(context_id, draft_id)
                 if row["message_id"] == message_id)
     assert lost.get("transcription_state") != "completed"
-    assert not [event for event in sdk_fakes.trace
-                if event.get("boundary") == "gemini"
-                and event.get("operation") == "generate_content"
-                and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"]
+    assert not [event for event in sdk_fakes.trace if is_audio_generation_trace(event)]
     audio_request_count = len(runtime.audio_requests)
     _assert_audio_payload_not_persisted(firestore_fake, runtime.task_requests)
 
@@ -1978,10 +1962,7 @@ def test_committed_transcript_survives_reply_failure_and_restarts_without_audio_
     assert failed_reply["send_attempts_started"] == 1
     assert len(deletion_calls) == 1
     initial_audio_requests = list(runtime.audio_requests)
-    transcription_calls = [event for event in sdk_fakes.trace
-                           if event.get("boundary") == "gemini"
-                           and event.get("operation") == "generate_content"
-                           and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"]
+    transcription_calls = [event for event in sdk_fakes.trace if is_audio_generation_trace(event)]
     assert len(transcription_calls) == 1
 
     _assert_audio_payload_not_persisted(firestore_fake, runtime.task_requests)
@@ -1996,10 +1977,7 @@ def test_committed_transcript_survives_reply_failure_and_restarts_without_audio_
         ), loop_factory=_selector_loop)
     assert replay.status_code == 200, replay.text
     assert runtime.audio_requests == initial_audio_requests
-    assert len([event for event in sdk_fakes.trace
-                if event.get("boundary") == "gemini"
-                and event.get("operation") == "generate_content"
-                and event.get("arguments", {}).get("model") == "gemini-3.5-transcribe"]) == 1
+    assert len([event for event in sdk_fakes.trace if is_audio_generation_trace(event)]) == 1
     assert len(deletion_calls) == 1
     delivered_reply = repository.get_notification(failed_reply["notification_id"])
     assert delivered_reply["state"] == "delivered"

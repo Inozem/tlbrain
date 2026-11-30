@@ -33,6 +33,8 @@ class TelegramDirectSaveInterrupted(RuntimeError):
 TELEGRAM_SAVE_INPUT_REFUSAL = (
     "I could not save that dialog because its input is invalid. Please correct it and try again."
 )
+TELEGRAM_PROCESSING_ERROR_REPLY = "An error occurred while processing your request. Please try again."
+TELEGRAM_UNCERTAIN_ROUTE_REPLY = "I could not determine what you want me to do. Please clarify."
 
 
 def _identifier(value: Any, fallback: str) -> str:

@@ -2072,6 +2072,174 @@ def test_worker_settles_prepared_clarification_and_advances_head(
         )
 
 
+@pytest.mark.parametrize("occupied_state", ["replaceable", "in_flight", "delivered_paraphrase"])
+def test_occupied_clarification_preserves_waiting_prompt_or_replaces_unsent_repeat(
+    firestore_fake, occupied_state,
+):
+    import hashlib
+
+    from services.connectors.telegram.models import (
+        ClarificationState, PendingClarification, build_clarification_id,
+    )
+    from services.connectors.telegram.queue import TelegramQueueCompletion
+    from services.connectors.telegram.runtime.ledger import FirestoreAgentLedger
+    from services.connectors.telegram.runtime.routing_context import BoundRef, RoutingContextSnapshot
+    from services.connectors.telegram.repository._clarifications import build_clarification_request
+    from services.connectors.telegram.repository._common import _document_ref
+    from services.connectors.telegram.queue import resolve_current_head_wakeup
+
+    client = firestore_fake.client_class()
+    repository = TelegramRepository(client)
+    command = parse_command("Move that conversation")
+    paraphrase = parse_command("Please move the discussed transcript somewhere else")
+    accepted = [
+        repository.accept_command(93001, chat_id=930, user_id=77, command=command, now=NOW),
+        repository.accept_command(93002, chat_id=930, user_id=77,
+                                  command=(paraphrase if occupied_state == "delivered_paraphrase"
+                                           else command),
+                                  now=NOW + timedelta(seconds=1)),
+        repository.accept_command(93003, chat_id=930, user_id=77,
+                                  command=parse_command("Next command"),
+                                  now=NOW + timedelta(seconds=2)),
+    ]
+    context_id = accepted[0].context_id
+
+    def prepared_completion(operation, lease):
+        current_command = (
+            paraphrase if operation.operation_id == accepted[1].operation_id
+            and occupied_state == "delivered_paraphrase" else command
+        )
+        conversation_id = "same-source-conversation"
+        command_ref = BoundRef(
+            ref=operation.input_ref,
+            digest=hashlib.sha256(current_command.text.encode()).hexdigest(),
+            context_id=context_id, actor_id=77, conversation_id=conversation_id,
+            operation_id=operation.operation_id,
+        )
+        history_ref = BoundRef(
+            ref="repeat-history", digest=hashlib.sha256(b"history").hexdigest(),
+            context_id=context_id, actor_id=77, conversation_id=conversation_id,
+            operation_id="repeat-history-op",
+        )
+        snapshot = RoutingContextSnapshot(
+            context_id=context_id, actor_id=77, operation_id=operation.operation_id,
+            selected_conversation_id=conversation_id, selected_conversation_kind="chat",
+            accepted_command=current_command.text, accepted_command_ref=command_ref,
+            full_history_ref=history_ref,
+        )
+        ledger = FirestoreAgentLedger(
+            client, context_id=context_id, operation_id=operation.operation_id,
+            owner=lease.owner, fence=lease.fence, clock=lambda: NOW,
+        )
+        context_checkpoint = ledger.save_routing_checkpoint(
+            "context", actor_id=77, conversation_id=conversation_id, value=snapshot.to_dict(),
+        )
+        clarification_id = build_clarification_id(context_id, operation.operation_id)
+        prefix = f"telegram_sessions/{context_id}/clarifications/{clarification_id}/"
+        pending = PendingClarification(
+            clarification_id=clarification_id, context_id=context_id, actor_id=77,
+            initiating_operation_id=operation.operation_id,
+            origin_conversation_id=conversation_id,
+            original_command_ref=context_checkpoint["ref"],
+            original_command_digest=context_checkpoint["digest"], action="move_transcript",
+            resolved_parameters={"doc_id": "same-doc"}, missing_slots=("destination",),
+            evidence_snapshot_ref=context_checkpoint["ref"],
+            evidence_snapshot_digest=context_checkpoint["digest"],
+            state=ClarificationState.WAITING, created_at=NOW, updated_at=NOW,
+            questions_ref=prefix + "questions", answers_ref=prefix + "answers",
+        )
+        request = build_clarification_request(
+            pending, context_checkpoint,
+            question={"slot": "destination", "options": ["Archive", "Inbox"]},
+            prompt_body="Which destination should I use?",
+        )
+        intent_checkpoint = ledger.save_routing_checkpoint(
+            "intent", actor_id=77, conversation_id=conversation_id, value=request,
+        )
+        command_document = _document_ref(client, operation.input_ref)
+        command_row = command_document.get().to_dict()
+        command_row["candidate"] = ""
+        command_document.set(command_row)
+        return repository.prepare_clarification_completion(intent_checkpoint)
+
+    processed = {}
+
+    def worker_for(expected_operation_id):
+        async def processor(_context_id, operation, lease):
+            assert operation.operation_id == expected_operation_id
+            processed[operation.operation_id] = processed.get(operation.operation_id, 0) + 1
+            return TelegramQueueCompletion("clarification", prepared_completion(operation, lease))
+        return TelegramQueueWorker(
+            client, processor, clock=lambda: NOW, owner_factory=lambda: "repeat-worker",
+        )
+
+    first_task = get_outbox_record(client, accepted[0].outbox_id)
+    assert _run(worker_for(accepted[0].operation_id).handle_task(task_payload(first_task))) is True
+    first_operation = client.collection(SESSIONS).document(context_id).collection(
+        "operations").document(accepted[0].operation_id).get().to_dict()
+    if occupied_state == "in_flight":
+        client.collection("notification_outbox").document(
+            first_operation["result"]["prompt_notification_id"],
+        ).update({
+            "send_attempts_started": 1, "in_flight_attempt_id": "attempt-in-flight",
+        })
+    elif occupied_state == "delivered_paraphrase":
+        client.collection("notification_outbox").document(
+            first_operation["result"]["prompt_notification_id"],
+        ).update({
+            "state": "delivered", "send_attempts_started": 1,
+            "message_id": 93004, "delivered_at": NOW,
+        })
+    second_wakeup = resolve_current_head_wakeup(client, context_id)
+    assert second_wakeup is not None
+    if occupied_state != "replaceable":
+        client.collection(SESSIONS).document(context_id).update({
+            "pending_save_operation_id": accepted[1].operation_id,
+        })
+    second_worker = worker_for(accepted[1].operation_id)
+    assert _run(second_worker.handle_task(task_payload(second_wakeup))) is True
+    assert processed[accepted[1].operation_id] == 1
+    _run(second_worker.handle_task(task_payload(second_wakeup)))
+    assert processed[accepted[1].operation_id] == 1
+
+    context_ref = client.collection(SESSIONS).document(context_id)
+    context = context_ref.get().to_dict()
+    old_parent = context_ref.collection("clarifications").document(
+        build_clarification_id(context_id, accepted[0].operation_id),
+    ).get().to_dict()
+    third_wakeup = resolve_current_head_wakeup(client, context_id)
+    assert third_wakeup is not None
+    if occupied_state != "replaceable":
+        assert "pending_save_operation_id" not in context
+        assert context["pending_clarification_id"] == build_clarification_id(
+            context_id, accepted[0].operation_id,
+        )
+        assert old_parent["state"] == "waiting"
+        assert third_wakeup.operation_id == accepted[2].operation_id
+        settled = context_ref.collection("operations").document(
+            accepted[1].operation_id,
+        ).get().to_dict()
+        assert settled["state"] == "completed"
+        assert settled["result_type"] == "ordinary"
+        notice_id = settled["notification_id"]
+        notice = client.collection("notification_outbox").document(notice_id).get().to_dict()
+        assert notice["kind"] == "final"
+        assert notice["operation_id"] == accepted[1].operation_id
+        assert notice["body"] == (
+            "Please answer the previous question with the full destination folder path, "
+            "including any parent folders."
+        )
+        assert notice["send_attempts_started"] == 0
+    else:
+        assert context["pending_clarification_id"] == build_clarification_id(
+            context_id, accepted[1].operation_id,
+        )
+        assert old_parent["state"] == "replaced"
+        assert old_parent["missing_slots"] == []
+        assert old_parent["revision"] == 2
+        assert third_wakeup.operation_id == accepted[2].operation_id
+
+
 @pytest.mark.parametrize("result_type", ["ordinary", "action"])
 def test_worker_records_explicit_ordinary_and_action_result_types(firestore_fake, result_type):
     from services.connectors.telegram.queue import TelegramQueueCompletion

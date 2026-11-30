@@ -179,18 +179,72 @@ async def _schedule_dispatch_status_checks(app: FastAPI, record: Any, publisher:
     await _offload_sync(_enqueue_status_check_records, records)
 
 
-async def _publish_ready_head_wakeup(app: FastAPI, record: Any) -> Any:
+async def _publish_ready_head_wakeup(app: FastAPI, record: Any, *, client: Any = None) -> Any:
     """Publish a canonical queue continuation after managed worker execution."""
     if not app.state.telegram_managed_runtime:
         return None
-    from core.integrations.firestore.client import get_client
     from services.connectors.telegram.queue import resolve_current_head_wakeup
 
-    client = get_client()
+    if client is None:
+        from core.integrations.firestore.client import get_client
+        client = get_client()
     wakeup = await _offload_sync(resolve_current_head_wakeup, client, record.context_id)
     if wakeup is not None:
         await _offload_sync(_publish_head_wakeup, client, wakeup.outbox_id)
     return client
+
+
+def _publish_committed_clarification_prompt(client: Any, record: Any) -> None:
+    """Retry publication of the prompt durably committed by this operation."""
+    if not record.operation_id:
+        return
+    from core.integrations.firestore.outbox import (
+        OUTBOX_COLLECTION, OutboxTargetKind, get_outbox_record,
+    )
+    from services.connectors.telegram.repository import SESSIONS
+    from services.connectors.telegram.models import build_clarification_id
+
+    operation_snapshot = (client.collection(SESSIONS).document(record.context_id)
+                          .collection("operations").document(record.operation_id).get())
+    operation = operation_snapshot.to_dict() or {} if operation_snapshot.exists else {}
+    if operation.get("result_type") != "clarification":
+        return
+    result = operation.get("result")
+    if (operation.get("operation_id") != record.operation_id
+            or operation.get("state") != "completed" or not isinstance(result, Mapping)
+            or result.get("clarification_id") is None
+            or type(result.get("generation")) is not int
+            or result["generation"] < 1):
+        raise RuntimeError("committed clarification result is malformed")
+    clarification_id, generation = result["clarification_id"], result["generation"]
+    if (generation != 1
+            or clarification_id != build_clarification_id(record.context_id, record.operation_id)):
+        raise RuntimeError("committed clarification producer identity is malformed")
+    seed = hashlib.sha256(f"{clarification_id}:{generation}".encode()).hexdigest()
+    expected_notification_id = "tgclarif-" + seed
+    expected_outbox_id = "tgclarifdispatch-" + seed
+    if (result.get("prompt_notification_id") != expected_notification_id
+            or result.get("prompt_outbox_id") != expected_outbox_id
+            or result.get("prompt_outbox_ref") != f"{OUTBOX_COLLECTION}/{expected_outbox_id}"):
+        raise RuntimeError("committed clarification task identity is malformed")
+    prompt_record = get_outbox_record(client, expected_outbox_id)
+    if (prompt_record is None
+            or prompt_record.target_kind is not OutboxTargetKind.TELEGRAM_DISPATCH
+            or prompt_record.context_id != record.context_id
+            or prompt_record.operation_id is not None
+            or prompt_record.notification_id != expected_notification_id
+            or prompt_record.generation != 1):
+        raise RuntimeError("committed clarification task binding is unavailable")
+    notification_snapshot = client.collection("notification_outbox").document(
+        expected_notification_id,
+    ).get()
+    notification = notification_snapshot.to_dict() or {} if notification_snapshot.exists else {}
+    if (notification.get("producer_operation_id") != record.operation_id
+            or notification.get("context_id") != record.context_id
+            or notification.get("clarification_id") != clarification_id
+            or notification.get("generation") != generation):
+        raise RuntimeError("committed clarification notification binding is unavailable")
+    _DurableOutboxPublisher(client).publish(expected_outbox_id)
 
 
 async def _publish_terminal_status(
@@ -754,7 +808,13 @@ def create_app(
                         "tg-preview-source-", "tgaudiorestart-",
                     ))):
                 return JSONResponse({"error": "Audio recovery enqueue unavailable"}, status_code=503)
-            client = await _publish_ready_head_wakeup(app, record)
+            if app.state.telegram_managed_runtime:
+                from core.integrations.firestore.client import get_client
+                client = await _offload_sync(get_client)
+                await _offload_sync(_publish_committed_clarification_prompt, client, record)
+                await _publish_ready_head_wakeup(app, record, client=client)
+            else:
+                client = await _publish_ready_head_wakeup(app, record)
             lifecycle_pending = await _publish_terminal_status(app, record, publisher, client)
             if lifecycle_pending is not None:
                 return lifecycle_pending

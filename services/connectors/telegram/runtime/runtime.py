@@ -37,10 +37,13 @@ from services.connectors.telegram.runtime.search_agent import (
     _SEARCH_READ_TOOLS, SearchAgentMixin, _SearchOnlyExecutor,
     _search_read_retryable,
 )
+from services.connectors.telegram.errors import (
+    TELEGRAM_PROCESSING_ERROR_REPLY, TELEGRAM_UNCERTAIN_ROUTE_REPLY,
+)
 
 _SYNC_POOL = ThreadPoolExecutor(thread_name_prefix="telegram-command-runtime")
-_PROCESSING_ERROR_REPLY = "An error occurred while processing your request. Please try again."
-_UNCERTAIN_ROUTE_REPLY = "I could not determine what you want me to do. Please clarify."
+_PROCESSING_ERROR_REPLY = TELEGRAM_PROCESSING_ERROR_REPLY
+_UNCERTAIN_ROUTE_REPLY = TELEGRAM_UNCERTAIN_ROUTE_REPLY
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -2974,12 +2977,38 @@ class _CommandExecution(SearchAgentMixin):
         answer = self._answer_from_checkpoint_turn(turn)
         if not isinstance(answer, str) or not answer.strip():
             return None
-        # The existing reply outbox is idempotent. It either returns the
-        # already delivered reply or resumes its saved chunks without rerunning
-        # source history, target preflight, model calls, or the mutation.
-        if not hasattr(self, "replies"):
-            self._compose_replies()
-        return await self.finish_reply(answer, presentation="rich_markdown")
+        existing_notice = await _offload(self._linked_existing_terminal_notice)
+        if existing_notice is not None:
+            disposition = await self.publisher.publish(existing_notice["notification_id"])
+            if disposition == "delivered":
+                return (QueueOperationState.FAILED if existing_notice.get("kind") == "error"
+                        else QueueOperationState.COMPLETED)
+            if disposition in {"failed", "delivery_unknown", "superseded", "not_found", "stale"}:
+                return QueueOperationState.FAILED
+            return QueueOperationState.RUNNING
+        # The existing reply outbox resumes without rerunning routing or mutation.
+        self._compose_replies()
+        answer = await self._canonical_move_reply(answer)
+        if isinstance(answer, QueueOperationState):
+            return answer
+        presentation = ("plain" if getattr(self, "_canonical_move_reply_plain", False)
+                        else "rich_markdown")
+        return await self.finish_reply(answer, presentation=presentation)
+
+    def _linked_existing_terminal_notice(self) -> Mapping[str, Any] | None:
+        """Return only this operation's immutable last terminal chunk."""
+        operation = self._queue_operation_row()
+        notification_id = operation.get("notification_id") if isinstance(operation, Mapping) else None
+        if not isinstance(notification_id, str):
+            return None
+        notification = self.runtime.repository.get_notification(notification_id)
+        if (not isinstance(notification, Mapping)
+                or notification.get("notification_id") != notification_id
+                or notification.get("context_id") != self.context_id
+                or notification.get("operation_id") != self.operation_id
+                or notification.get("kind") not in {"final", "error"}):
+            return None
+        return notification
 
     @staticmethod
     def _answer_from_checkpoint_turn(turn: Mapping[str, Any]) -> Any:
@@ -5631,10 +5660,15 @@ class _CommandExecution(SearchAgentMixin):
             )
             if isinstance(answer, QueueOperationState):
                 return answer
+            answer = await self._canonical_move_reply(answer)
+            if isinstance(answer, QueueOperationState):
+                return answer
             if not await self._persist_visible_document_answer(conversation_id, answer):
                 return QueueOperationState.RUNNING
             delivery = await self.finish_reply(
-                answer, presentation=("plain" if self._has_verified_metadata else "rich_markdown"),
+                answer, presentation=("plain" if self._has_verified_metadata
+                                      or getattr(self, "_canonical_move_reply_plain", False)
+                                      else "rich_markdown"),
             )
             if delivery != QueueOperationState.COMPLETED:
                 return delivery
@@ -5645,11 +5679,16 @@ class _CommandExecution(SearchAgentMixin):
                 answer = await self._include_verified_direct_metadata(answer, conversation_id)
                 if isinstance(answer, QueueOperationState):
                     return answer
+                answer = await self._canonical_move_reply(answer)
+                if isinstance(answer, QueueOperationState):
+                    return answer
                 if not await self._persist_visible_document_answer(conversation_id, answer):
                     return QueueOperationState.RUNNING
                 return await self.finish_reply(
                     answer,
-                    presentation=("plain" if self._has_verified_metadata else "rich_markdown"),
+                    presentation=("plain" if self._has_verified_metadata
+                                  or getattr(self, "_canonical_move_reply_plain", False)
+                                  else "rich_markdown"),
                 )
             if result == QueueOperationState.COMPLETED:
                 route = await _offload(self.runtime.repository.get_route_control,
@@ -5684,6 +5723,27 @@ class _CommandExecution(SearchAgentMixin):
                 return QueueOperationState.RUNNING
             return await self._finish_processing_error()
         return result
+
+    async def _canonical_move_reply(self, answer: str) -> str | QueueOperationState:
+        """Replace model prose only when this operation has a confirmed move result."""
+        application_route = getattr(self, "application_route", None)
+        if not isinstance(application_route, Mapping) or application_route.get("name") != "move_transcript":
+            return answer
+        from services.connectors.telegram.runtime.tools import verified_move_destination_path
+
+        try:
+            destination = await _offload(
+                verified_move_destination_path, self.runtime.repository.client,
+                self.context_id, self.operation_id, application_route, self.pinned,
+            )
+        except Exception:
+            return QueueOperationState.RUNNING
+        if not isinstance(destination, str):
+            return await self.finish_reply(
+                _PROCESSING_ERROR_REPLY, kind="error", failure_final=True,
+            )
+        self._canonical_move_reply_plain = True
+        return f'Moved the document to “{destination or "root"}”.'
 
     async def _persist_visible_document_answer(
         self, conversation_id: str | None, answer: str,

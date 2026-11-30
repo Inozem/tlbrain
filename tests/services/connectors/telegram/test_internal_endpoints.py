@@ -429,6 +429,86 @@ def test_clarification_tasks_deliver_through_both_endpoints_without_queue_worker
     assert repository2.get_notification(operation2["result"]["prompt_notification_id"])["message_id"] == 902
 
 
+def test_completed_clarification_dispatch_retries_committed_prompt_enqueue(
+    firestore_fake, monkeypatch,
+):
+    from core.integrations.firestore.outbox import get_outbox_record
+    from services.connectors.telegram.repository._common import SESSIONS
+    _publish_t011_clarification = _t011_notification_setup_helper()
+
+    monkeypatch.setattr(asyncio, "to_thread", _direct_to_thread)
+    client, _repository, accepted, _pending = _publish_t011_clarification(firestore_fake)
+    monkeypatch.setenv("TELEGRAM_CONTROL_QUEUE", "telegram-test-control")
+    monkeypatch.setenv(
+        "TELEGRAM_DELIVERY_URL", "https://telegram.pytest.invalid/internal/deliver",
+    )
+    monkeypatch.setenv("CLOUD_TASKS_OIDC_AUDIENCE", "https://telegram.pytest.invalid")
+    monkeypatch.setenv("OIDC_AUDIENCE", "https://telegram.pytest.invalid")
+    monkeypatch.setenv("CLOUD_TASKS_OIDC_SERVICE_ACCOUNT_EMAIL", "tasks@example.invalid")
+    monkeypatch.setenv("OIDC_SERVICE_ACCOUNT_EMAIL", "tasks@example.invalid")
+    operation_ref = client.collection(SESSIONS).document(accepted.context_id).collection(
+        "operations").document(accepted.operation_id)
+    operation_before = operation_ref.get().to_dict()
+    assert operation_before["state"] == "completed"
+    prompt_id = operation_before["result"]["prompt_outbox_id"]
+    prompt_record = get_outbox_record(client, prompt_id)
+    calls = []
+
+    def enqueue_task(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("temporary enqueue failure")
+
+    monkeypatch.setattr("core.integrations.cloud_tasks.client.enqueue_task", enqueue_task)
+    monkeypatch.setattr("core.integrations.firestore.client.get_client", lambda: client)
+
+    class Worker:
+        async def handle_task(self, _payload):
+            return False
+
+    app = create_app(queue_worker=Worker(), oidc_verifier=lambda _: type(
+        "Identity", (), {"authorized": True}
+    )())
+    app.state.telegram_managed_runtime = True
+    monkeypatch.setattr(
+        "services.connectors.telegram.app.main._first_ack_state", lambda _record: "delivered",
+    )
+    async def no_status_checks(*_args):
+        return None
+    async def existing_head_wakeup(*_args, **_kwargs):
+        return client
+    monkeypatch.setattr(
+        "services.connectors.telegram.app.main._schedule_dispatch_status_checks", no_status_checks,
+    )
+    monkeypatch.setattr(
+        "services.connectors.telegram.app.main._publish_ready_head_wakeup", existing_head_wakeup,
+    )
+    monkeypatch.setattr(
+        "services.connectors.telegram.app.main._publish_terminal_status",
+        lambda *_args: asyncio.sleep(0, result=None),
+    )
+    producer_record = get_outbox_record(client, accepted.outbox_id)
+    payload = task_payload(producer_record)
+    endpoint = _route(app, "/internal/dispatch")
+
+    async def invoke():
+        first = await endpoint(_request("/internal/dispatch", payload, "valid"))
+        second = await endpoint(_request("/internal/dispatch", payload, "valid"))
+        return first, second
+
+    first, second = _run(invoke())
+    assert first.status_code == 503
+    assert second == {"status": "noop"}
+    assert len(calls) == 2
+    assert calls[0]["task_id"] == calls[1]["task_id"] == prompt_record.task_name
+    assert calls[0]["body"] == calls[1]["body"]
+    assert "operation_id" not in calls[0]["body"]
+    assert calls[0]["body"]["notification_id"] == operation_before["result"][
+        "prompt_notification_id"
+    ]
+    assert operation_ref.get().to_dict() == operation_before
+
+
 def test_noncanonical_dispatch_keeps_noop_order_before_publisher_initialization(
     firestore_fake, monkeypatch,
 ):

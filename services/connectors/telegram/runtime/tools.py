@@ -414,6 +414,118 @@ def stable_effect_id(operation_id: str, call_ordinal: int) -> str:
     return f"telegram-effect-{digest}"
 
 
+def verified_move_destination_path(
+    client: Any, context_id: str, parent_operation_id: str,
+    application_route: Mapping[str, Any] | None = None,
+    expected_route: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return a canonical folder path only for this operation's confirmed move effect."""
+    if application_route is None:
+        from services.connectors.telegram.runtime.ledger import FirestoreAgentLedger
+
+        turn_ref = (client.collection("telegram_sessions").document(context_id)
+                    .collection("operations").document(parent_operation_id)
+                    .collection("agent_checkpoints").document("turn"))
+        turn = turn_ref.get().to_dict() or {}
+        conversation_id = turn.get("conversation_id")
+        if not isinstance(conversation_id, str) or not conversation_id:
+            return None
+        ledger = FirestoreAgentLedger(
+            client, context_id=context_id, operation_id=parent_operation_id,
+            owner="status-read", fence=0, clock=lambda: datetime.now(timezone.utc),
+        )
+        try:
+            application_route = ledger._load_application_route(turn.get("application_route"))
+        except (TypeError, ValueError, KeyError):
+            return None
+    if not isinstance(application_route, Mapping):
+        return None
+    contextual = application_route.get("contextual")
+    summary = contextual.get("summary") if isinstance(contextual, Mapping) else None
+    arguments = application_route.get("arguments")
+    ordinal = application_route.get("ordinal")
+    if (application_route.get("name") != "move_transcript"
+            or type(ordinal) is not int or ordinal < 0
+            or not isinstance(arguments, Mapping)
+            or not isinstance(contextual, Mapping)
+            or contextual.get("context_id") != context_id
+            or contextual.get("operation_id") != parent_operation_id
+            or (expected_route is not None and summary != expected_route)):
+        return None
+    try:
+        from core.operations import registry
+        validated = registry.validate_arguments("move_transcript", dict(arguments))
+    except (TypeError, ValueError, KeyError):
+        return None
+    destination_id = (contextual.get("resolved", {}).get("destination_id")
+                      if isinstance(contextual.get("resolved"), Mapping) else None)
+    root_id = (contextual.get("resolved", {}).get("root_id")
+               if isinstance(contextual.get("resolved"), Mapping) else None)
+    plan = contextual.get("fixed_plan")
+    steps = plan.get("steps") if isinstance(plan, Mapping) else None
+    step = steps[0] if isinstance(steps, list) and len(steps) == 1 else None
+    if (not isinstance(destination_id, str) or not destination_id
+            or not isinstance(root_id, str) or not root_id
+            or not isinstance(step, Mapping)
+            or step.get("ordinal") != ordinal
+            or step.get("name") != "move_transcript"
+            or step.get("arguments") != validated
+            or step.get("target_doc_id") != validated.get("doc_id")
+            or application_route.get("target_doc_id") != validated.get("doc_id")
+            or not isinstance(step.get("resolved_targets"), Mapping)
+            or step["resolved_targets"].get("doc_id") != validated.get("doc_id")
+            or step["resolved_targets"].get("destination_id") != destination_id
+            or step["resolved_targets"].get("root_id") != root_id):
+        return None
+
+    child_id = "telegram-tool-" + hashlib.sha256(
+        f"{parent_operation_id}\0{ordinal}".encode("utf-8")
+    ).hexdigest()
+    effect_id = stable_effect_id(parent_operation_id, ordinal)
+    checkpoint = (client.collection("telegram_sessions").document(context_id)
+                  .collection("operations").document(parent_operation_id)
+                  .collection("agent_checkpoints").document(f"tool-{ordinal}")
+                  .get().to_dict() or {})
+    serialized = json.dumps({"name": "move_transcript", "arguments": validated},
+                            sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    input_digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    if (checkpoint.get("operation_id") != child_id
+            or checkpoint.get("validated_input") != {
+                "name": "move_transcript", "arguments": validated, "digest": input_digest,
+            }
+            or checkpoint.get("resolved_targets_binding") != step.get("resolved_targets")):
+        return None
+
+    from core.integrations.firestore.mutations import get_mutation_effect
+    from core.integrations.firestore.write_plans import digest, get_write_plan
+    from core.operations.models import EffectState
+
+    effect = get_mutation_effect(client, child_id, effect_id)
+    write_plan = get_write_plan(client, child_id, effect_id)
+    plan_record = write_plan.get("plan") if isinstance(write_plan, Mapping) else None
+    metadata = plan_record.get("metadata") if isinstance(plan_record, Mapping) else None
+    if (not isinstance(write_plan, Mapping) or not isinstance(plan_record, Mapping)
+            or not isinstance(metadata, Mapping)
+            or not isinstance(metadata.get("desired_state"), Mapping)
+            or effect is None or effect.state != EffectState.CONFIRMED
+            or effect.operation_id != child_id or effect.effect_id != effect_id
+            or effect.kind != "parent_move"
+            or effect.desired_payload_digest != digest(validated)
+            or effect.desired_state_digest != digest(metadata["desired_state"])
+            or write_plan.get("operation_id") != child_id
+            or write_plan.get("effect_id") != effect_id
+            or write_plan.get("arguments_digest") != digest(validated)
+            or metadata.get("write_type") != "move_transcript"
+            or metadata.get("doc_id") != validated.get("doc_id")
+            or metadata.get("target_id") != destination_id
+            or metadata.get("root_id") != root_id
+            or metadata.get("resolved_targets") != step.get("resolved_targets")
+            or metadata.get("desired_state", {}).get("drive_parent") != destination_id):
+        return None
+
+    return "/".join(validated["folder_path"])
+
+
 def _require_matching_tool_checkpoint(
     checkpoint: Mapping[str, Any], *, operation_id: str, name: str,
     arguments: Mapping[str, Any], digest: str,

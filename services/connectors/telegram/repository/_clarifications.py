@@ -259,6 +259,7 @@ class _ClarificationGuard:
     operation: Mapping[str, Any]
     accepted_command: Mapping[str, Any]
     clarification: PendingClarification | None
+    clarification_data: Mapping[str, Any] | None = None
 
 
 def _read_clarification_publication_targets(
@@ -274,6 +275,260 @@ def _read_clarification_publication_targets(
     )
     if any(snapshot.exists for snapshot in snapshots):
         raise ValueError("clarification publication target already exists")
+
+
+@dataclass(frozen=True, slots=True)
+class _OccupiedWaitingSlot:
+    parent_ref: Any
+    parent_data: Mapping[str, Any]
+    notification: Mapping[str, Any]
+    old_command: Mapping[str, Any]
+    old_context_ref: Mapping[str, Any]
+    old_context_value: Mapping[str, Any]
+
+
+def _read_occupied_waiting_slot(
+    repository: Any, transaction: Any, *, guard: Any,
+    completion: PreparedClarificationCompletion,
+) -> _OccupiedWaitingSlot | None:
+    """Read and validate the occupied prompt evidence once for replacement or notice."""
+    context = guard.context
+    parent = guard.clarification
+    clarification_id = context.get("pending_clarification_id")
+    generation = context.get("clarification_generation")
+    if (parent is None or not isinstance(clarification_id, str)
+            or type(generation) is not int or generation < 1
+            or parent.clarification_id != clarification_id
+            or parent.context_id != completion.pending.context_id
+            or parent.actor_id != completion.pending.actor_id
+            or parent.state is not ClarificationState.WAITING
+            or parent.generation != generation):
+        return None
+    from services.connectors.telegram.models import build_clarification_id
+    if clarification_id != build_clarification_id(parent.context_id, parent.initiating_operation_id):
+        return None
+
+    parent_ref = _document_ref(
+        repository.client,
+        f"{SESSIONS}/{parent.context_id}/clarifications/{clarification_id}",
+    )
+    parent_data = guard.clarification_data
+    if not isinstance(parent_data, Mapping):
+        return None
+    if (parent_data.get("context_id") != parent.context_id
+            or parent_data.get("clarification_id") != clarification_id
+            or parent_data.get("actor_id") != parent.actor_id
+            or parent_data.get("initiating_operation_id") != parent.initiating_operation_id
+            or parent_data.get("state") != ClarificationState.WAITING.value
+            or parent_data.get("generation") != generation):
+        return None
+
+    question_ref = parent_ref.collection("questions").document(str(generation))
+    question_snapshot = question_ref.get(transaction=transaction)
+    if not question_snapshot.exists:
+        return None
+    question = question_snapshot.to_dict() or {}
+    expected_seed = hashlib.sha256(f"{clarification_id}:{generation}".encode()).hexdigest()
+    notification_id = "tgclarif-" + expected_seed
+    if (question.get("protocol") != "clarification-question-v1"
+            or question.get("context_id") != parent.context_id
+            or question.get("actor_id") != parent.actor_id
+            or question.get("clarification_id") != clarification_id
+            or question.get("generation") != generation
+            or question.get("question_ref") != question_ref.path
+            or question.get("prompt_notification_id") != notification_id):
+        return None
+    notification_ref = repository.client.collection(NOTIFICATIONS).document(notification_id)
+    notification_snapshot = notification_ref.get(transaction=transaction)
+    if not notification_snapshot.exists:
+        return None
+    notification = notification_snapshot.to_dict() or {}
+    from services.connectors.telegram.repository._notifications.clarification_delivery import (
+        _validate_clarification_prompt_binding,
+    )
+    try:
+        binding = _validate_clarification_prompt_binding(
+            notification, context, parent, question, question_ref.path,
+        )
+    except (TypeError, ValueError, KeyError):
+        return None
+    if (notification.get("kind") != "clarification"
+            or notification.get("context_id") != parent.context_id
+            or notification.get("actor_id") != parent.actor_id
+            or notification.get("clarification_id") != clarification_id
+            or notification.get("generation") != generation
+            or binding.get("producer_operation_id") != parent.initiating_operation_id):
+        return None
+
+    old_operation_ref = repository.client.collection(SESSIONS).document(
+        parent.context_id,
+    ).collection("operations").document(parent.initiating_operation_id)
+    old_operation_snapshot = old_operation_ref.get(transaction=transaction)
+    if not old_operation_snapshot.exists:
+        return None
+    old_operation = old_operation_snapshot.to_dict() or {}
+    old_result = old_operation.get("result")
+    old_binding = old_operation.get("clarification_completion_binding")
+    if (old_operation.get("operation_id") != parent.initiating_operation_id
+            or old_operation.get("state") != "completed"
+            or old_operation.get("result_type") != "clarification"
+            or not isinstance(old_result, Mapping)
+            or old_result.get("clarification_id") != clarification_id
+            or old_result.get("generation") != generation
+            or old_result.get("prompt_notification_id") != notification_id
+            or old_result.get("prompt_outbox_id") != "tgclarifdispatch-" + expected_seed
+            or old_result.get("question_ref") != question_ref.path
+            or not isinstance(old_binding, Mapping)
+            or old_binding.get("context_id") != parent.context_id
+            or old_binding.get("operation_id") != parent.initiating_operation_id
+            or old_binding.get("actor_id") != parent.actor_id
+            or old_binding.get("clarification_id") != clarification_id
+            or old_binding.get("generation") != generation
+            or old_binding.get("context_ref") != parent.original_command_ref
+            or old_binding.get("context_digest") != parent.original_command_digest
+            or old_binding.get("identity_digest") != old_operation.get("identity_digest")
+            or old_binding.get("input_ref") != old_operation.get("input_ref")):
+        return None
+    _old_command_ref, old_command = repository._command_for_operation(
+        transaction, context_id=parent.context_id,
+        operation_id=parent.initiating_operation_id, operation=old_operation,
+    )
+    if (not isinstance(old_command, Mapping)
+            or old_command.get("context_id") != parent.context_id
+            or old_command.get("operation_id") != parent.initiating_operation_id
+            or old_command.get("user_id") != parent.actor_id):
+        return None
+    checkpoint_snapshot = _document_ref(
+        repository.client, parent.original_command_ref,
+    ).get(transaction=transaction)
+    if not checkpoint_snapshot.exists:
+        return None
+    checkpoint_row = checkpoint_snapshot.to_dict() or {}
+    try:
+        old_context_ref = _routing_reference_data({
+            key: checkpoint_row.get(key) for key in (
+                "routing_protocol", "schema_version", "kind", "context_id",
+                "operation_id", "actor_id", "conversation_id", "ref", "digest",
+                "byte_length",
+            )
+        })
+        old_context_value = _read_routing_checkpoint_value(
+            repository.client, old_context_ref, transaction=transaction,
+        )
+    except (TypeError, ValueError, KeyError):
+        return None
+    if (old_context_ref["kind"] != "context"
+            or old_context_ref["context_id"] != parent.context_id
+            or old_context_ref["operation_id"] != parent.initiating_operation_id
+            or old_context_ref["actor_id"] != parent.actor_id
+            or old_context_ref["conversation_id"] != parent.origin_conversation_id
+            or old_context_ref["digest"] != parent.original_command_digest
+            or not isinstance(old_context_value, Mapping)
+            or not isinstance(old_context_value.get("accepted_command"), str)):
+        return None
+    return _OccupiedWaitingSlot(
+        parent_ref=parent_ref, parent_data=parent_data, notification=notification,
+        old_command=old_command, old_context_ref=old_context_ref,
+        old_context_value=old_context_value,
+    )
+
+
+def _unsent_repeat_replacement(
+    *, guard: Any,
+    completion: PreparedClarificationCompletion,
+    slot: _OccupiedWaitingSlot, now: datetime,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Return a replacement only for an identical request with a never-sent prompt."""
+    parent = guard.clarification
+    current = completion.pending
+    notification = slot.notification
+    if (notification.get("state") != "pending"
+            or type(notification.get("send_attempts_started")) is not int
+            or notification.get("send_attempts_started") != 0
+            or type(notification.get("edit_attempts_started")) is not int
+            or notification.get("edit_attempts_started") != 0
+            or notification.get("unknown_send_outcome") is not False
+            or notification.get("in_flight_attempt_id") is not None
+            or notification.get("message_id") is not None
+            or notification.get("delivered_at") is not None):
+        return None
+    old_command = slot.old_command
+    old_operation_id = parent.initiating_operation_id
+    command = guard.accepted_command
+    if (old_command.get("kind") != command.get("kind")
+            or not _canonical_equal(old_command.get("action_metadata"), command.get("action_metadata"))):
+        return None
+    if (parent.origin_conversation_id != current.origin_conversation_id
+            or parent.action != current.action
+            or not _canonical_equal(
+                parent.to_dict()["resolved_parameters"], current.to_dict()["resolved_parameters"],
+            )
+            or parent.missing_slots != current.missing_slots):
+        return None
+    request = completion.request
+    if (slot.old_context_ref["context_id"] != current.context_id
+            or slot.old_context_ref["operation_id"] != old_operation_id
+            or slot.old_context_ref["actor_id"] != current.actor_id
+            or slot.old_context_ref["conversation_id"] != current.origin_conversation_id
+            or slot.old_context_value.get("accepted_command")
+            != completion.context_value.get("accepted_command")
+            or notification.get("body") != request.get("prompt", {}).get("body")
+            or notification.get("presentation") != request.get("prompt", {}).get("presentation")):
+        return None
+    replaced = dict(slot.parent_data)
+    replaced.update({
+        "state": ClarificationState.REPLACED.value,
+        "missing_slots": [],
+        "revision": parent.revision + 1,
+        "updated_at": now,
+    })
+    return slot.parent_ref, replaced
+
+
+def _publish_occupied_slot_notice(
+    repository: Any, transaction: Any, *, context_id: str, operation_id: str,
+    now: datetime, slot: _OccupiedWaitingSlot, updated_context: dict[str, Any],
+    operation_data: dict[str, Any], next_id: str | None,
+    next_data: dict[str, Any] | None, prepare_wakeup: Any,
+) -> None:
+    """Stage an ordinary linked notice and next-head wake for a valid occupied slot."""
+    if next_id and next_data is not None and prepare_wakeup is None:
+        raise ValueError("next queue head requires a wakeup preparer")
+    wake_writes = (
+        list(prepare_wakeup(transaction, next_id, next_data, updated_context))
+        if next_id and next_data is not None else []
+    )
+    notification_id = "telegram-command-" + hashlib.sha256(
+        f"{operation_id}:final".encode("utf-8"),
+    ).hexdigest()
+    notification_ref = repository.client.collection(NOTIFICATIONS).document(notification_id)
+    notification_snapshot = notification_ref.get(transaction=transaction)
+    parent = slot.parent_data
+    move_destination_missing = (
+        parent.get("action") == "move_transcript"
+        and "destination" in parent.get("missing_slots", ())
+    )
+    body = (
+        "Please answer the previous question with the full destination folder path, "
+        "including any parent folders."
+        if move_destination_missing else
+        "Another clarification is still waiting. Please answer its previous question, "
+        "then send this request again."
+    )
+    notice = repository.prepare_notification_in_transaction(
+        notification_id, context_id=context_id, kind="final", body=body, now=now,
+        context_data=updated_context,
+        existing_data=(notification_snapshot.to_dict() or {})
+        if notification_snapshot.exists else None,
+        operation_id=operation_id,
+    )
+    operation_data["result_type"] = "ordinary"
+    operation_data["notification_id"] = notification_id
+    if updated_context.get("pending_save_operation_id") == operation_id:
+        updated_context.pop("pending_save_operation_id", None)
+    transaction.set(notification_ref, notice)
+    for prepared in wake_writes:
+        write_prepared_outbox_record(transaction, prepared)
 
 
 def _prepare_clarification_outboxes(
@@ -299,6 +554,7 @@ def _write_clarification_publication(
     transaction: Any, *, parent_ref: Any, parent_data: Mapping[str, Any],
     question_ref: Any, question_data: Mapping[str, Any], notification_ref: Any,
     notification_data: Mapping[str, Any], prompt_task: Any, wake_writes: list[Any],
+    replacement_write: tuple[Any, dict[str, Any]] | None = None,
 ) -> None:
     """Stage the already prepared clarification documents and outbox rows."""
     transaction.set(parent_ref, dict(parent_data))
@@ -307,6 +563,9 @@ def _write_clarification_publication(
     write_prepared_outbox_record(transaction, prompt_task)
     for prepared in wake_writes:
         write_prepared_outbox_record(transaction, prepared)
+    if replacement_write is not None:
+        replaced_ref, replaced_data = replacement_write
+        transaction.set(replaced_ref, dict(replaced_data))
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +662,7 @@ def _publish_clarification_in_transaction(
     guard = repository._read_clarification_guard(
         transaction, context_id=context_id, operation_id=operation_id,
         actor_id=completion.pending.actor_id, owner=owner, fence=fence, now=now,
+        allow_occupied=True,
     )
     operation_ref = repository.client.collection(SESSIONS).document(context_id).collection(
         "operations").document(operation_id)
@@ -437,6 +697,25 @@ def _publish_clarification_in_transaction(
     if verified_request != request or verified_context != context_value:
         raise ValueError("clarification checkpoints changed before completion")
 
+    replacement_write = None
+    if guard.clarification is not None:
+        slot = _read_occupied_waiting_slot(
+            repository, transaction, guard=guard, completion=completion,
+        )
+        if slot is None:
+            raise ValueError("clarification queue slot is occupied")
+        replacement_write = _unsent_repeat_replacement(
+            guard=guard, completion=completion,
+            slot=slot, now=now,
+        )
+        if replacement_write is None:
+            _publish_occupied_slot_notice(
+                repository, transaction, context_id=context_id,
+                operation_id=operation_id, now=now, slot=slot,
+                updated_context=updated_context, operation_data=operation_data,
+                next_id=next_id, next_data=next_data, prepare_wakeup=prepare_wakeup,
+            )
+            return
     _read_clarification_publication_targets(
         transaction, parent_ref=plan.parent_ref, question_ref=plan.question_ref,
         notification_ref=plan.notification_ref, task_ref=plan.task_ref,
@@ -469,6 +748,7 @@ def _publish_clarification_in_transaction(
         question_ref=plan.question_ref, question_data=plan.question_data,
         notification_ref=plan.notification_ref, notification_data=notification_data,
         prompt_task=prompt_task, wake_writes=wake_writes,
+        replacement_write=replacement_write,
     )
 
 
@@ -744,6 +1024,7 @@ class _TelegramClarificationMixin:
         clarification_id: str | None = None,
         expected_generation: int | None = None,
         expected_revision: int | None = None,
+        allow_occupied: bool = False,
     ) -> _ClarificationGuard | None:
         """Read accepted operation scope and optional waiting record in a transaction.
 
@@ -778,12 +1059,33 @@ class _TelegramClarificationMixin:
 
         pointer_id = context.get("pending_clarification_id")
         pointer_generation = context.get("clarification_generation", 0)
+        clarification_data = None
         if clarification_id is None:
-            if pointer_id is not None:
+            if pointer_id is not None and not allow_occupied:
                 return None
             if type(pointer_generation) is not int or pointer_generation < 0:
                 return None
-            clarification = None
+            if pointer_id is None:
+                clarification = None
+            else:
+                if (not isinstance(pointer_id, str) or pointer_generation < 1):
+                    return None
+                pointer_ref = _document_ref(
+                    self.client,
+                    f"{SESSIONS}/{context_id}/clarifications/{pointer_id}",
+                )
+                pointer_snapshot = pointer_ref.get(transaction=transaction)
+                clarification_data = (
+                    pointer_snapshot.to_dict() or {} if pointer_snapshot.exists else None
+                )
+                clarification = (_strict_scoped_record(
+                    clarification_data or {}, context_id=context_id,
+                    clarification_id=pointer_id, actor_id=actor_id,
+                ) if pointer_snapshot.exists else None)
+                if (clarification is None
+                        or clarification.state is not ClarificationState.WAITING
+                        or clarification.generation != pointer_generation):
+                    return None
         else:
             clarification = _read_waiting_target(
                 self, transaction, context_id=context_id,
@@ -796,4 +1098,5 @@ class _TelegramClarificationMixin:
         return _ClarificationGuard(
             context=dict(context), operation=dict(operation),
             accepted_command=dict(command), clarification=clarification,
+            clarification_data=clarification_data,
         )

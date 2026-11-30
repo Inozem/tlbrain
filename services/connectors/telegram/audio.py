@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
 import logging
@@ -14,7 +15,10 @@ from typing import Any
 from google.genai import types
 
 from core.integrations.gemini.client import make_client
-from core.integrations.gemini.transcription import transcribe_part
+from core.integrations.gemini.transcription import (
+    TRANSCRIPTION_SYSTEM_INSTRUCTION,
+    transcribe_part,
+)
 from core.operations.models import OperationError
 from core.operations.retries import (
     ConfirmedStageFailure,
@@ -76,25 +80,29 @@ def _get(value: Any, key: str, default: Any = None) -> Any:
     return getattr(value, key, default)
 
 
-def _wire_model(value: Any) -> Any:
-    if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
-    return value
-
-
-def _request_size(part: types.Part, config: types.GenerateContentConfig) -> int:
+def _request_size(part: types.Part) -> int:
+    """Measure the inline JSON body using the Google SDK's wire representation."""
+    inline = part.inline_data
+    if inline is None:
+        raise ValueError("Gemini inline size requires inline audio data")
     body = {
-        "contents": _wire_model(types.UserContent(parts=[part])),
-        "generationConfig": _wire_model(config),
+        "contents": [{"role": "user", "parts": [{"inlineData": {
+            "data": base64.b64encode(inline.data).decode("ascii"),
+            "mime_type": inline.mime_type,
+        }}]}],
+        "systemInstruction": {
+            "parts": [{"text": TRANSCRIPTION_SYSTEM_INSTRUCTION}],
+            "role": "user",
+        },
+        "generationConfig": {},
     }
-    return len(json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    return len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
 
 
-def _inline_request_size(data_length: int, mime_type: str,
-                         config: types.GenerateContentConfig) -> int:
+def _inline_request_size(data_length: int, mime_type: str) -> int:
     """Measure exact JSON request size without first materializing large Base64."""
     empty_part = types.Part(inline_data=types.Blob(data=b"", mime_type=mime_type))
-    return _request_size(empty_part, config) + 4 * ((data_length + 2) // 3)
+    return _request_size(empty_part) + 4 * ((data_length + 2) // 3)
 
 
 def _alaw_sample(value: int) -> int:
@@ -542,13 +550,12 @@ class TelegramAudioTranscriber:
 
             await self._assert_current()
             client = self.gemini_client_factory(single_attempt=True)
-            config = _transcription_config()
             part = None
-            if _inline_request_size(len(provider_data), provider_mime, config) <= self.inline_request_limit_bytes:
+            if _inline_request_size(len(provider_data), provider_mime) <= self.inline_request_limit_bytes:
                 inline_part = types.Part(
                     inline_data=types.Blob(data=provider_data, mime_type=provider_mime),
                 )
-                if _request_size(inline_part, config) <= self.inline_request_limit_bytes:
+                if _request_size(inline_part) <= self.inline_request_limit_bytes:
                     part = inline_part
             if part is None:
                 temporary_file = tempfile.TemporaryFile(mode="w+b")
@@ -634,9 +641,3 @@ class TelegramAudioTranscriber:
             return
         from services.connectors.telegram.runtime.runtime import _offload
         await _offload(self.assert_current)
-
-
-def _transcription_config() -> types.GenerateContentConfig:
-    from core.integrations.gemini.transcription import transcription_config
-
-    return transcription_config()
