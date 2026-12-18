@@ -19,6 +19,45 @@ def _get(value: Any, key: str, default: Any = None) -> Any:
     return value.get(key, default) if isinstance(value, Mapping) else getattr(value, key, default)
 
 
+def _numbered_retry_terminal_stage(
+    client: Any, core_governor: Any, parent_governor: Any, *, core_operation_id: str,
+    parent_operation_id: str,
+) -> tuple[str, Any] | None:
+    """Find a durably exhausted core/finalization stage for this exact retry."""
+    if not callable(getattr(core_governor, "get_stage", None)):
+        core_governor = _TelegramSaveRetryGovernor(client)
+    stage_keys = [
+        (core_governor, core_operation_id, key)
+        for key in ("validate", "classify", "create", "fill", "metadata", "index_dispatch")
+    ]
+    stage_keys.extend((
+        (parent_governor, parent_operation_id, f"telegram.finalize.{core_operation_id}.docs"),
+        (parent_governor, parent_operation_id, f"telegram.finalize.{core_operation_id}.drive"),
+    ))
+    for governor, operation_id, stage_key in stage_keys:
+        try:
+            if not callable(getattr(governor, "get_stage", None)):
+                continue
+            terminal_check = getattr(governor, "_is_terminal_stage", None)
+            stage = governor.get_stage(operation_id, stage_key)
+            if callable(terminal_check):
+                terminal = terminal_check(stage)
+            else:
+                error = getattr(stage, "last_error", None)
+                terminal = bool(
+                    getattr(stage, "in_flight_attempt_id", None) is None
+                    and error is not None
+                    and (not getattr(error, "retryable", True)
+                         or getattr(stage, "failures", 0)
+                         >= getattr(governor, "max_failures", 3))
+                )
+            if terminal:
+                return stage_key, stage
+        except Exception:
+            continue
+    return None
+
+
 def _reconcile_finalization_read(governor: Any, stage_key: str, callback: Any) -> Any:
     """Confirm a fresh idempotent read or charge its known provider failure."""
     from core.operations.models import OperationError
@@ -146,19 +185,80 @@ def _accept_core_save(
 class _TelegramSharedSaveRuntime:
     """Coordinate shared save acceptance, receipt finalization, and queue fencing."""
 
+    def reconcile_numbered_retry(
+        self, context_id: str, operation: Any, lease: Any, *, intent_id: str,
+        retry_governor: Any = None,
+    ) -> None:
+        """Run the existing marker reconciliation for a numbered retry before audio IO."""
+        from core.integrations.firestore.operations import OPERATIONS_COLLECTION, get_operation
+        from core.integrations.firestore.save_intents import get_save_intent
+
+        operation_id = _get(operation, "operation_id")
+        if not isinstance(operation_id, str) or not isinstance(intent_id, str) or not intent_id:
+            raise ValueError("numbered retry binding is invalid")
+        shared = get_operation(self.repository.client, operation_id)
+        intent = get_save_intent(self.repository.client, intent_id)
+        if (shared is None or intent is None or shared.save_intent_id != intent_id
+                or intent.state.value not in {"dispatched", "unknown", "confirmed"}
+                or not isinstance(shared.immutable_input_digest, str)
+                or not shared.immutable_input_digest
+                or not isinstance(shared.immutable_input_ref, str)
+                or not shared.immutable_input_ref):
+            raise ValueError("numbered retry save intent is not reconcilable")
+        raw_snapshot = self.repository.client.collection(OPERATIONS_COLLECTION).document(
+            operation_id,
+        ).get()
+        raw_operation = raw_snapshot.to_dict() or {} if raw_snapshot.exists else {}
+        binding = raw_operation.get("origin_binding")
+        if not isinstance(binding, Mapping) or binding.get("context_id") != context_id:
+            raise ValueError("numbered retry origin binding changed")
+        if (raw_operation.get("operation_id") != operation_id
+                or raw_operation.get("save_intent_id") != intent_id
+                or raw_operation.get("origin") != OperationOrigin.TELEGRAM.value
+                or raw_operation.get("immutable_input_digest") != shared.immutable_input_digest
+                or raw_operation.get("immutable_input_ref") != shared.immutable_input_ref):
+            raise ValueError("numbered retry shared operation binding changed")
+        draft_id = binding.get("draft_id")
+        if not isinstance(draft_id, str) or not draft_id:
+            raise ValueError("numbered retry draft binding is unavailable")
+        draft = self.repository.get_draft(context_id, draft_id) or {}
+        if (binding.get("manifest_digest") != draft.get("manifest_digest")
+                or draft.get("active_save_operation_id") != operation_id
+                or draft.get("immutable_save_intent_id") != intent_id):
+            raise ValueError("numbered retry draft provenance changed")
+        # _save_core reloads the original immutable input and advances the same
+        # core operation, intent, marker, parent and confirmed stage checkpoints.
+        # Its create stage only performs a marker lookup while the intent is
+        # dispatched/unknown; confirmed intents continue fill/index without
+        # revisiting Telegram audio or issuing another create. A completed core
+        # operation is handled by the existing local certificate recovery path.
+        if shared.state is not OperationState.COMPLETED:
+            self._save_core(
+                context_id=context_id, draft_id=draft_id,
+                parent_operation_id=operation_id, lease=lease,
+                classified={}, core_operation_id=operation_id,
+                save_intent_id=intent_id, origin_binding=dict(binding),
+                origin_operation_ref=raw_operation.get("origin_operation_ref"),
+                numbered_retry_reconciliation=True, retry_governor=retry_governor,
+            )
+
     def _save_core(self, *, context_id: str, draft_id: str, parent_operation_id: str,
                    lease: Any, classified: Mapping[str, Any], core_operation_id: str | None = None,
                    save_intent_id: str | None = None,
                    origin_binding: Mapping[str, str] | None = None,
                    origin_operation_ref: str | None = None,
+                   numbered_retry_reconciliation: bool = False,
                    retry_governor: Any = None, **_kwargs: Any) -> Mapping[str, Any]:
         """Advance one provenance-bound shared save through real index confirmation."""
         from core.config import get_root_folder_id
         from core.dialogs.saving import advance_save
         from core.dialogs.completion import finalize_save
         from core.integrations.firestore.folders import get_all_folders, get_folders_by_speaker
-        from core.integrations.firestore.operations import claim_operation, get_operation, release_operation
+        from core.integrations.firestore.operations import (
+            claim_operation, fail_operation, get_operation, release_operation,
+        )
         from core.integrations.firestore.save_intents import SAVE_INTENTS_COLLECTION, get_save_intent
+        from core.operations.models import OperationError
         from core.utils.retry import SINGLE_ATTEMPT_RETRY_POLICY
         from core.operations.outbox import TaskTargetConfig, publish_due_outbox_records
         from core.integrations.firestore.outbox import OutboxTargetKind
@@ -183,12 +283,22 @@ class _TelegramSharedSaveRuntime:
                     "save", "shared_save_failed", retryable_stage=False,
                 )
             raise TelegramSavePending(stage="save")
+        core_stage_governor = _TelegramSaveRetryGovernor(
+            client, clock=_RuntimeClock(self.clock),
+        )
         try:
             self._bind_origin(client, operation_id, owner, global_lease.fence, binding)
             if core_op.state is not OperationState.COMPLETED:
                 self._assert_parent_lease(context_id, parent_operation_id, lease)
                 root = get_root_folder_id()
                 folders = lambda: get_all_folders(client, single_attempt=True)
+                core_retry_governor = _ParentBoundRetryGovernor(
+                    core_stage_governor,
+                    clock=self.clock,
+                    assert_current=lambda: self._assert_parent_lease(
+                        context_id, parent_operation_id, lease,
+                    ),
+                )
 
                 def drive_factory():
                     from core.integrations.google_drive.client import build_drive_service_rw
@@ -217,15 +327,7 @@ class _TelegramSharedSaveRuntime:
                             speaker, client, single_attempt=True,
                         )
                     ], suggestion=lambda *_args: None,
-                 drive=drive_factory,
-                 docs=docs_factory,
-                 governor=_ParentBoundRetryGovernor(
-                     _TelegramSaveRetryGovernor(client, clock=_RuntimeClock(self.clock)),
-                     clock=self.clock,
-                     assert_current=lambda: self._assert_parent_lease(
-                         context_id, parent_operation_id, lease,
-                     ),
-                 ),
+                    drive=drive_factory, docs=docs_factory, governor=core_retry_governor,
                 )
             target_url = os.environ.get("VECTOR_SYNC_URL", "").rstrip("/")
             task_queue = os.environ.get("DIALOG_OPERATIONS_QUEUE")
@@ -277,6 +379,56 @@ class _TelegramSharedSaveRuntime:
                     ),
                     "indexed": True,
                     "completion_certificate": certificate, "title": record.title}
+        except Exception as error:
+            # A numbered retry is one shared attempt over an unchanged original
+            # create gate. Fail only this shared attempt when the intent remains
+            # unresolved; never overwrite a positively confirmed marker or an
+            # index-pending outcome.
+            if numbered_retry_reconciliation and not isinstance(error, TelegramSavePending):
+                try:
+                    current_intent = get_save_intent(client, save_intent_id)
+                    if (current_intent is not None
+                            and current_intent.state.value in {"dispatched", "unknown"}):
+                        fail_operation(
+                            client, operation_id, owner=owner, fence=global_lease.fence,
+                            error=OperationError(
+                                code="numbered_retry_unresolved", category="execution",
+                                message="Numbered retry could not confirm the original save result",
+                                retryable=False, stage="save",
+                            ), now=self.clock(),
+                        )
+                    elif (current_intent is not None
+                          and current_intent.state.value == "confirmed"):
+                        terminal = _numbered_retry_terminal_stage(
+                            client, core_stage_governor, retry_governor,
+                            core_operation_id=operation_id,
+                            parent_operation_id=parent_operation_id,
+                        )
+                        if terminal is not None:
+                            stage_key, stage = terminal
+                            previous = stage.last_error
+                            fail_operation(
+                                client, operation_id, owner=owner, fence=global_lease.fence,
+                                error=OperationError(
+                                    code=(previous.code if previous is not None
+                                          else "numbered_retry_stage_failed"),
+                                    category=(previous.category if previous is not None
+                                              else "execution"),
+                                    message="Confirmed document save could not complete its shared stage",
+                                    retryable=False,
+                                    service=previous.service if previous is not None else None,
+                                    stage=stage_key,
+                                    sanitized_message=(previous.sanitized_message
+                                                       if previous is not None else None),
+                                    occurred_at=(previous.occurred_at
+                                                 if previous is not None else self.clock()),
+                                    failures=stage.failures,
+                                    operation_id=operation_id,
+                                ), now=self.clock(),
+                            )
+                except Exception:
+                    pass
+            raise
         finally:
             current = get_operation(client, operation_id)
             if current is not None and current.lease_owner == owner:

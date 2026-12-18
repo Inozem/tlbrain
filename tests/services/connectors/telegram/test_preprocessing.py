@@ -67,6 +67,43 @@ def test_restores_intake_order_and_keeps_source_message_ids():
     assert [_source_ids(item) for item in prepared] == [[101], [202], [303]]
 
 
+def test_new_drafts_use_original_received_message_ids():
+    messages = [
+        {**_message(303, "third", intake_sequence=1, reliable_author_key="u3"), "original_order_key": 303},
+        {**_message(101, "first", intake_sequence=3, reliable_author_key="u1"), "original_order_key": 101},
+        {**_message(202, "second", intake_sequence=2, reliable_author_key="u2"), "original_order_key": 202},
+    ]
+
+    prepared = _preprocess(messages)
+
+    assert [_field(item, "text") for item in prepared] == ["first", "second", "third"]
+    assert [_source_ids(item) for item in prepared] == [[101], [202], [303]]
+
+
+def test_legacy_string_ids_keep_numeric_intake_order():
+    prepared = _preprocess([
+        _message("10", "ten", intake_sequence="10", reliable_author_key="u10"),
+        _message("2", "two", intake_sequence="2", reliable_author_key="u2"),
+    ])
+
+    assert [_field(item, "text") for item in prepared] == ["two", "ten"]
+    assert [_source_ids(item) for item in prepared] == [[2], [10]]
+
+
+def test_explicit_frozen_ids_override_both_intake_and_message_ids():
+    messages = [
+        {**_message(101, "first", intake_sequence=2, reliable_author_key="u1"), "original_order_key": 101},
+        {**_message(202, "second", intake_sequence=3, reliable_author_key="u2"), "original_order_key": 202},
+        {**_message(303, "third", intake_sequence=1, reliable_author_key="u3"), "original_order_key": 303},
+    ]
+
+    module = importlib.import_module("services.connectors.telegram.preprocessing")
+    prepared = module.preprocess_messages(messages, frozen_message_ids=[202, 303, 101])
+
+    assert [_field(item, "text") for item in prepared] == ["second", "third", "first"]
+    assert [_source_ids(item) for item in prepared] == [[202], [303], [101]]
+
+
 @pytest.mark.parametrize(
     ("counts", "expected_count"),
     [((18, 24, 31), 1), ((12, 43), 1)],
@@ -306,3 +343,30 @@ def test_persisted_completed_audio_transcription_is_accepted():
     prepared = _preprocess([source])
 
     assert _field(prepared[0], "text") == "caption\n\nsaved transcript"
+
+
+def test_audio_pipeline_transcription_keeps_legacy_precedence_over_saved_text():
+    source = _message(1, "caption")
+    source.update({
+        "audio_file_id": "audio-1",
+        "transcription_state": "completed",
+        "transcription_text": "shown and committed transcript",
+        "transcription": "different transient text",
+    })
+
+    prepared = _preprocess([source])
+
+    assert _field(prepared[0], "text") == "caption\n\ndifferent transient text"
+
+
+def test_legacy_latest_carrier_metadata_does_not_reclassify_caption_as_audio():
+    source = _message(1, "caption only")
+    source.update({
+        "latest_input_file_id": "legacy-carrier",
+        "transcription_state": "pending",
+    })
+
+    prepared = _preprocess([source])
+
+    assert len(prepared) == 1
+    assert _field(prepared[0], "text") == "caption only"

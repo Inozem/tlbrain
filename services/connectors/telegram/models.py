@@ -400,6 +400,47 @@ class TelegramTranscriptionState(StrEnum):
     NOT_REQUIRED = "not_required"
 
 
+class TelegramAudioProcessingState(StrEnum):
+    """Source-scoped lifecycle for durable Telegram audio processing."""
+
+    PENDING = "pending"
+    PROCESSING = "processing"
+    AWAITING_RESEND = "awaiting_resend"
+    TRANSCRIBED = "transcribed"
+
+
+class TelegramAudioTextCheckpointState(StrEnum):
+    """Safe result of checking an immutable source transcript checkpoint."""
+
+    ABSENT = "absent"
+    VERIFIED = "verified"
+    INVALID = "invalid"
+
+
+class TelegramAudioTranscriptCommitResult(StrEnum):
+    """Whether a source transcript commit was newly published or replayed."""
+
+    NEW = "new"
+    EXISTING = "existing"
+    STALE = "stale"
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramAudioSourceLease:
+    """Metadata-only authority returned by an exact-source processing claim."""
+
+    context_id: str
+    draft_id: str
+    source_id: int
+    input_epoch: int
+    owner: str
+    fence: int
+    slot_id: str
+    expires_at: datetime
+    rpc_deadline_at: datetime
+    lease_check_outbox_id: str
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramContext:
     chat_id: int
@@ -464,6 +505,8 @@ class TelegramDraft:
     prepared_count: int = 0
     context_capacity: int | None = None
     preparation_digest: str | None = None
+    # Appended for positional-constructor compatibility with legacy callers.
+    order_version: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ordered_message_ids", tuple(self.ordered_message_ids))
@@ -491,6 +534,11 @@ class TelegramSourceMessage:
     transcription_text: str | None = None
     transcription_ref: str | None = None
     transcription_error: str | None = None
+    # These fields are omitted from persistence when absent on legacy records.
+    original_order_key: int | None = None
+    telegram_sent_at: datetime | None = None
+    # Appended for positional-constructor compatibility with older callers.
+    audio_file_extension: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

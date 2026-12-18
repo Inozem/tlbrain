@@ -141,6 +141,21 @@ class TelegramStatusChecks:
                     if delivery_state not in {"delivered", "failed", "delivery_unknown"}:
                         raise RuntimeError("Telegram status notification delivery is pending")
                     return str(state)
+                clarification = await asyncio.to_thread(
+                    self._linked_clarification_notification, record, queue_operation,
+                )
+                if clarification:
+                    clarification_id = clarification["notification_id"]
+                    if clarification.get("state") in {
+                        "superseded", "failed", "delivery_unknown",
+                    }:
+                        return str(state)
+                    delivery_state = await self.notification_publisher.publish(clarification_id)
+                    if delivery_state not in {
+                        "delivered", "failed", "delivery_unknown", "superseded",
+                    }:
+                        raise RuntimeError("Telegram clarification delivery is pending")
+                    return str(state)
                 if await asyncio.to_thread(self._managed_save_is_processing, record, queue_operation):
                     progress_id = await asyncio.to_thread(
                         self._ensure_progress_notification, record, {"state": "running"},
@@ -317,6 +332,52 @@ class TelegramStatusChecks:
                              and row.get("receipt_terminal_kind") == expected_kind))):
                 return notification_id
         return None
+
+    def _linked_clarification_notification(
+        self, record: Any, queue_operation: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Find the exact immutable typed prompt already prepared for this operation."""
+        if (not isinstance(queue_operation, dict) or not record.context_id
+                or not record.operation_id
+                or queue_operation.get("state") != "completed"
+                or queue_operation.get("operation_id") != record.operation_id
+                or queue_operation.get("context_id", record.context_id) != record.context_id
+                or queue_operation.get("result_type") != "clarification"):
+            return None
+        result = queue_operation.get("result")
+        binding = queue_operation.get("clarification_completion_binding")
+        if (not isinstance(result, dict) or not isinstance(binding, dict)
+                or binding.get("context_id") != record.context_id
+                or binding.get("operation_id") != record.operation_id
+                or result.get("clarification_id") != binding.get("clarification_id")
+                or result.get("generation") != binding.get("generation")):
+            return None
+        notification_id = result.get("prompt_notification_id")
+        question_ref = result.get("question_ref")
+        clarification_id = binding.get("clarification_id")
+        generation = binding.get("generation")
+        if (not isinstance(notification_id, str) or not isinstance(question_ref, str)
+                or not isinstance(clarification_id, str) or type(generation) is not int
+                or generation < 1):
+            return None
+        expected_ref = (
+            f"telegram_sessions/{record.context_id}/clarifications/{clarification_id}"
+            f"/questions/{generation}"
+        )
+        if question_ref != expected_ref:
+            return None
+        from services.connectors.telegram.repository import TelegramRepository
+
+        row = TelegramRepository(self.client).get_notification(notification_id)
+        if (not isinstance(row, dict)
+                or row.get("notification_id") != notification_id
+                or row.get("context_id") != record.context_id
+                or row.get("producer_operation_id") != record.operation_id
+                or row.get("kind") != "clarification"
+                or row.get("clarification_id") != clarification_id
+                or row.get("generation") != generation):
+            return None
+        return row
 
     def _managed_save_dialog_number(
         self, record: Any, queue_operation: dict[str, Any] | None,
@@ -527,7 +588,32 @@ class TelegramStatusChecks:
             self.client, record.context_id, record.operation_id,
         )
         if state == "completed":
-            body = "Operation completed."
+            from services.connectors.telegram.errors import (
+                TELEGRAM_PROCESSING_ERROR_REPLY, TELEGRAM_UNCERTAIN_ROUTE_REPLY,
+            )
+
+            queue_operation = _read_queue_operation(
+                self.client, record.context_id, record.operation_id,
+            )
+            route = queue_operation.get("route_control") if isinstance(queue_operation, dict) else None
+            if (isinstance(route, dict) and route.get("status") == "uncertain"
+                    and route.get("kind") == "substantive"):
+                body = TELEGRAM_UNCERTAIN_ROUTE_REPLY
+            elif (isinstance(route, dict) and isinstance(route.get("tool_choice"), dict)
+                  and route["tool_choice"].get("name") == "move_transcript"):
+                from services.connectors.telegram.runtime.tools import verified_move_destination_path
+
+                destination = verified_move_destination_path(
+                    self.client, record.context_id, record.operation_id,
+                    expected_route=route,
+                )
+                if isinstance(destination, str):
+                    body = f'Moved the document to “{destination or "root"}”.'
+                else:
+                    body = TELEGRAM_PROCESSING_ERROR_REPLY
+                    expected_kind = "error"
+            else:
+                body = "Operation completed."
         else:
             from services.connectors.telegram.errors import format_terminal_error
             from core.integrations.firestore.operations import get_operation

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from services.connectors.telegram.source_order import order_messages
+
 from services.connectors.telegram.models import PreparedUtterance
 
 
@@ -25,6 +27,16 @@ def _source_fragment(value: Any) -> str | None:
 
 def _state_value(value: Any) -> Any:
     return getattr(value, "value", value)
+
+
+def is_audio_source(message: Any) -> bool:
+    """Identify audio using either its carrier or persisted transcription state."""
+    return bool(
+        _get(message, "audio_file_id") is not None
+        or _get(message, "latest_input_file_id") is not None
+        or _state_value(_get(message, "audio_input_state")) not in (None, "not_required")
+        or _state_value(_get(message, "transcription_state")) not in (None, "not_required")
+    )
 
 
 def _message_transcription(message: Any) -> str | None:
@@ -75,15 +87,11 @@ def _is_merge_eligible(author: str | None, word_count: int) -> bool:
     return author is not None and word_count < 50
 
 
-def preprocess_messages(messages: Sequence[Any]) -> list[PreparedUtterance]:
+def preprocess_messages(
+    messages: Sequence[Any], *, frozen_message_ids: Sequence[int] | None = None,
+) -> list[PreparedUtterance]:
     """Restore source order and combine eligible contiguous author messages."""
-    ordered = sorted(
-        messages,
-        key=lambda message: (
-            int(_get(message, "intake_sequence")),
-            int(_get(message, "message_id")),
-        ),
-    )
+    ordered = order_messages(messages, frozen_message_ids=frozen_message_ids)
 
     prepared: list[PreparedUtterance] = []
     block_messages: list[Any] = []

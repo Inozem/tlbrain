@@ -301,11 +301,18 @@ def test_forward_rejects_naive_or_malformed_timestamp_before_writing(firestore_f
     assert firestore_fake.documents == {}
 
 
-def test_forward_rejects_raw_or_unknown_message_fields(firestore_fake):
+@pytest.mark.parametrize("field,value", [
+    ("raw_update", {"text": "private"}),
+    ("original_order_key", 101),
+    ("telegram_sent_at", NOW),
+])
+def test_forward_rejects_client_supplied_or_unknown_message_fields(
+    firestore_fake, field, value,
+):
     repo = TelegramRepository(firestore_fake.client_class())
     with pytest.raises(ValueError, match="normalized"):
         repo.accept_forward(
-            1, chat_id=42, message={**_message(), "raw_update": {"text": "private"}}, now=NOW
+            1, chat_id=42, message={**_message(), field: value}, now=NOW
         )
     assert firestore_fake.documents == {}
 
@@ -341,19 +348,23 @@ def test_transcription_checkpoint_is_message_scoped_idempotent_and_preserves_sou
     ) == {"ordered_message_ids": [101, 102], "manifest_digest": "sealed-digest"}
 
 
-def test_transcription_failure_checkpoint_stores_only_safe_bounded_category(firestore_fake):
+@pytest.mark.parametrize("error_code", [
+    "unsupported_audio", "invalid_audio", "conflicting_metadata", "audio_too_large",
+    "access_denied", "download_failed", "service_unavailable", "transcription_failed",
+])
+def test_transcription_failure_checkpoint_stores_only_safe_bounded_category(firestore_fake, error_code):
     client = firestore_fake.client_class()
     repo = TelegramRepository(client)
     accepted = _accept(repo)
     before = repo.list_messages(accepted.context_id, accepted.draft_id)[0]
 
     repo.checkpoint_transcription_failure(
-        accepted.context_id, accepted.draft_id, 101, "transcription_failed",
+        accepted.context_id, accepted.draft_id, 101, error_code,
     )
 
     after = repo.list_messages(accepted.context_id, accepted.draft_id)[0]
     assert after["transcription_state"] == "failed"
-    assert after["transcription_error"] == "transcription_failed"
+    assert after["transcription_error"] == error_code
     assert after["transcription_text"] is None
     assert after["text"] == before["text"]
     assert after["audio_file_id"] == before["audio_file_id"]

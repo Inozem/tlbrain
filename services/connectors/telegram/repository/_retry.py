@@ -51,6 +51,7 @@ class _RetryState:
     completed_stages: dict[str, dict[str, Any]]
     old_manifest: dict[str, Any]
     unprepared: bool = False
+    preview_recovery_required: bool = False
 
 
 @dataclass(slots=True)
@@ -351,6 +352,7 @@ def _build_retry_state(
     core_input_digest: str,
     core_input_ref: str,
     unprepared: bool = False,
+    preview_recovery_required: bool = False,
 ) -> _RetryState:
     """Assemble the validated retry envelope and its confirmed checkpoint."""
     intent = source.intent
@@ -373,7 +375,33 @@ def _build_retry_state(
         completed_stages=completed_stages,
         old_manifest=source.old_manifest,
         unprepared=unprepared,
+        preview_recovery_required=preview_recovery_required,
     )
+
+
+def _legacy_retry_has_audio_source(
+    client: Any, transaction: Any, *, context_id: str, draft: _RetryDraft,
+) -> bool:
+    """Require the exact legacy numbered retry to publish its audio preview."""
+    has_audio = False
+    draft_ref = _document_ref(
+        client, f"{SESSIONS}/{context_id}/drafts/{draft.draft_id}",
+    )
+    for source_id in draft.ordered_ids:
+        snapshot = draft_ref.collection("messages").document(str(source_id)).get(
+            transaction=transaction,
+        )
+        source = snapshot.to_dict() or {} if snapshot.exists else {}
+        mime = source.get("audio_mime_type") or source.get("mime_type")
+        is_audio = (
+            isinstance(mime, str) and mime.lower().startswith("audio/")
+        ) or any(isinstance(source.get(key), str) and source.get(key)
+                 for key in ("audio_file_id", "file_id", "file_unique_id",
+                             "audio_file_unique_id"))
+        if not is_audio:
+            continue
+        has_audio = True
+    return has_audio
 
 
 def _load_retry_state(
@@ -445,6 +473,9 @@ def _load_retry_state(
             create_gate_operation_id=draft.previous_operation_id,
             completed_stages=completed_stages,
             core_input_digest="", core_input_ref="", unprepared=True,
+            preview_recovery_required=_legacy_retry_has_audio_source(
+                client, transaction, context_id=context_id, draft=draft,
+            ),
         )
     if not source.shared_exists or not source.intent_exists:
         return None
@@ -469,6 +500,14 @@ def _load_retry_state(
         completed_stages=completed_stages,
         core_input_digest=core_input_digest,
         core_input_ref=core_input_ref,
+        preview_recovery_required=(
+            source.intent.get("state") in {"planned", "rejected"}
+            and source.intent.get("doc_id") is None
+            and source.intent.get("create_outcome") in {None, "rejected"}
+            and _legacy_retry_has_audio_source(
+                client, transaction, context_id=context_id, draft=draft,
+            )
+        ),
     )
 
 
@@ -500,6 +539,7 @@ def _persist_retry(
     request_operation_id: str | None = None,
     request_ref: Any = None,
     accepted_command_ref: str | None = None,
+    accepted_actor_user_id: int | None = None,
 ) -> TelegramIntakeResult:
     """Append queue and outbox records, then persist the retry's immutable envelope."""
     retry_manifest_ref = state.draft_ref.collection("save_manifests").document(operation_id)
@@ -584,6 +624,19 @@ def _persist_retry(
         "manifest_ref": retry_manifest_path,
         "updated_at": now,
     })
+    if state.preview_recovery_required:
+        state.draft["numbered_retry_preview_requirement"] = {
+            "context_id": context_id,
+            "draft_id": state.draft_id,
+            "dialog_number": state.dialog_number,
+            "ordered_message_ids": list(state.ordered_ids),
+            "manifest_digest": state.digest,
+            "save_intent_id": state.intent_id,
+            "retry_operation_id": operation_id,
+            "state": "awaiting_preview",
+            "owner_user_id": accepted_actor_user_id,
+            "created_at": now,
+        }
     transaction.set(state.draft_ref, state.draft)
     _update_context_queue(
         state.context, sequence=queue_operation.sequence, operation_id=operation_id, now=now,
@@ -789,6 +842,9 @@ class _TelegramRetryMixin:
                 command_ref=command_ref, receipt_ref=request_ref, now=now,
                 request_operation_id=request_operation_id, request_ref=request_ref,
                 accepted_command_ref=input_ref,
+                accepted_actor_user_id=(
+                    command.get("user_id") if type(command.get("user_id")) is int else None
+                ),
             )
 
         return _txn(self.client.transaction(max_attempts=5))

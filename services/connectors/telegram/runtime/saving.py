@@ -12,7 +12,9 @@ from typing import Any
 
 from core.operations.models import OperationState
 from services.connectors.telegram.repository import TelegramRepository
-from services.connectors.telegram.repository._common import _document_ref
+from services.connectors.telegram.repository._common import (
+    _document_ref, _numbered_retry_preview_binding_projection,
+)
 from services.connectors.telegram.runtime.ledger import FirestoreAgentLedger
 from services.connectors.telegram.runtime.save_fencing import (
     _GuardedGoogleProxy, _ParentBoundRetryGovernor, _RuntimeClock, _TelegramSaveRetryGovernor,
@@ -147,6 +149,15 @@ class TelegramSaveRuntime(_TelegramSharedSaveRuntime, _TelegramCommittedSaveRunt
                 or row.get("route_control", {}).get("kind") != "save"):
             return None
         draft_id = command.get("draft_id")
+        recovery = row.get("numbered_retry_preview_binding")
+        if isinstance(recovery, Mapping):
+            if (recovery.get("context_id") != context_id
+                    or recovery.get("draft_id") != draft_id
+                    or recovery.get("save_intent_id") != row.get("save_intent_id")
+                    or command.get("numbered_retry_preview_binding")
+                        != _numbered_retry_preview_binding_projection(recovery)):
+                return None
+            return (draft_id, row["save_intent_id"])
         return (draft_id, operation_id) if isinstance(draft_id, str) and draft_id else None
 
     def _load_saved_request(self, context_id: str, intent_id: str, lease: Any,
@@ -627,8 +638,13 @@ class TelegramSaveRuntime(_TelegramSharedSaveRuntime, _TelegramCommittedSaveRunt
         if type(number) is not int or number < 1:
             return "The save completed, but its verified dialog number is unavailable."
         from services.connectors.telegram.notifications import (
-            _VerifiedTelegramLifecycle, build_lifecycle_body,
+            _VerifiedTelegramLifecycle, build_lifecycle_body, is_preview_v1_draft,
         )
+        route_control = _get(operation, "route_control")
+        numbered_retry = (
+            isinstance(route_control, Mapping) and route_control.get("kind") == "retry"
+        )
+        document_link_required = is_preview_v1_draft(draft) and not numbered_retry
         logger.info("Telegram save completed", extra={
             "event": "telegram_save_settlement", "operation_id": operation_id,
             "context_id": context_id, "doc_id": shared.doc_id,
@@ -640,6 +656,8 @@ class TelegramSaveRuntime(_TelegramSharedSaveRuntime, _TelegramCommittedSaveRunt
             stage="save", reason="completed", folder_path=folder_path,
             completion_confirmed=True, classification_outcome=outcome,
             title=shared.title,
+            document_id=shared.doc_id if document_link_required else None,
+            document_link_required=document_link_required,
         )) + _skipped_content_note(draft, self._queue_row(context_id, operation))
 
     def commit_completed_save(self, context_id: str, operation: Any, lease: Any) -> bool:

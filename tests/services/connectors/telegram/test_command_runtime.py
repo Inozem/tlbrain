@@ -128,6 +128,13 @@ def test_router_prompt_carries_only_safe_document_and_focus_metadata():
     assert prompt["conversation_history"] == [
         {"role": "user", "parts": [{"text": "Earlier question"}]},
     ]
+    assert "TLBrain's Telegram command router" in prompt["instruction"]
+    assert "save conversations forwarded from Telegram" in prompt["instruction"]
+    assert "set document_selector=null" in prompt["instruction"]
+    assert "Preserve the requested destination and nested folder names in folder_selector" in prompt[
+        "instruction"
+    ]
+    assert "never convert it into a save request" in prompt["instruction"]
     assert "must not be included" not in repr(prompt)
 
 

@@ -33,9 +33,24 @@ _IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,480}$")
 _SOURCE_FIELDS = frozenset({
     "message_id", "original_date", "source_chat_id", "source_message_id", "source_user_id",
     "reliable_author_key", "display_speaker", "text", "caption", "audio_file_id",
-    "audio_file_unique_id", "audio_mime_type", "audio_file_size", "transcription_state",
+    "audio_file_unique_id", "audio_mime_type", "audio_file_extension", "audio_file_size", "transcription_state",
     "transcription_text", "transcription_ref", "transcription_error",
 })
+
+
+def _numbered_retry_preview_binding_projection(binding: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the exact retry authorization identity without Firestore timestamps."""
+    fields = (
+        "context_id", "draft_id", "dialog_number", "ordered_message_ids",
+        "manifest_digest", "save_intent_id", "retry_operation_id", "state",
+        "owner_user_id", "recovery_request_ids", "recovery_request_id",
+        "recovery_notification_id", "composition_sha256", "save_notification_id",
+    )
+    return {
+        key: list(value) if key in {"ordered_message_ids", "recovery_request_ids"}
+        and isinstance(value, (list, tuple)) else value
+        for key in fields if (value := binding.get(key)) is not None
+    }
 
 
 def _aware(value: datetime, name: str) -> datetime:
@@ -368,6 +383,8 @@ def _persisted_cleanup_binding_matches(
 
 def _draft_data(draft: TelegramDraft) -> dict[str, Any]:
     data = asdict(draft)
+    if data.get("order_version") is None:
+        data.pop("order_version", None)
     data["state"] = draft.state.value
     data["ordered_message_ids"] = list(draft.ordered_message_ids)
     data["completed_audio_ids"] = list(draft.completed_audio_ids)
@@ -388,6 +405,12 @@ def _draft_from(data: Mapping[str, Any]) -> dict[str, Any]:
 
 def _source_data(message: TelegramSourceMessage) -> dict[str, Any]:
     data = asdict(message)
+    if data.get("original_order_key") is None:
+        data.pop("original_order_key", None)
+    if data.get("telegram_sent_at") is None:
+        data.pop("telegram_sent_at", None)
+    if data.get("audio_file_extension") is None:
+        data.pop("audio_file_extension", None)
     data["transcription_state"] = message.transcription_state.value
     return data
 

@@ -79,6 +79,78 @@ def _cleanup_type():
     ).TelegramDraftCleanup
 
 
+def _snapshot_transcript_parts(db, *, context_id, draft_id, source_id):
+    """Read the real READY transcript manifest and every stored part."""
+    source_ref = (db.collection("telegram_sessions").document(context_id)
+                  .collection("drafts").document(draft_id)
+                  .collection("messages").document(str(source_id)))
+    source = source_ref.get().to_dict()
+    assert source and source.get("transcription_ref")
+    parts_ref = source_ref.collection("transcript_parts")
+    manifest_id = source["transcription_ref"].rsplit("/", 1)[1]
+    manifest = parts_ref.document(manifest_id).get().to_dict()
+    assert manifest and manifest.get("ready") is True
+    part_rows = [row for row in parts_ref.stream() if row.id != manifest_id]
+    assert part_rows
+    for row in part_rows:
+        assert row.to_dict()
+    return {
+        "context_id": context_id,
+        "draft_id": draft_id,
+        "parts_ref": parts_ref,
+        "manifest_id": manifest_id,
+        "part_ids": {row.id for row in part_rows},
+    }
+
+
+def _assert_certificate_scoped_transcript_cleanup(db, snapshot, *, sibling_source_ref,
+                                                   sibling_manifest_id, sibling_part_ids):
+    """Require a real Save certificate to clean only its finalized source parts."""
+    context_id, draft_id = snapshot["context_id"], snapshot["draft_id"]
+    draft_ref = db.collection("telegram_sessions").document(context_id).collection(
+        "drafts",
+    ).document(draft_id)
+    draft = draft_ref.get().to_dict()
+    assert draft and draft.get("state") == "cleaned"
+    local = draft.get("completion_certificate")
+    assert local and local.get("context_id") == context_id
+    assert local.get("draft_id") == draft_id
+    assert local.get("manifest_digest") == draft.get("manifest_digest")
+    intent_id = local.get("save_intent_id")
+    assert isinstance(intent_id, str) and intent_id
+    from core.integrations.firestore.save_intents import SAVE_INTENTS_COLLECTION
+    intent = db.collection(SAVE_INTENTS_COLLECTION).document(intent_id).get().to_dict()
+    assert intent and isinstance(intent.get("completion_certificate"), dict)
+    certificate = intent["completion_certificate"]
+    expected_origin = {
+        "context_id": context_id,
+        "draft_id": draft_id,
+        "manifest_digest": draft["manifest_digest"],
+    }
+    assert certificate["origin_binding"] == expected_origin
+    assert certificate["operation_id"] == local["operation_id"]
+    assert certificate["save_intent_id"] == intent_id
+    assert local["origin_binding"] == (
+        context_id, draft_id, draft["manifest_digest"],
+    )
+    assert certificate["receipt_ref"].startswith("index_completions/")
+    authorization = intent.get("cleanup_authorization")
+    assert authorization == {
+        "certificate_id": certificate["certificate_id"],
+        "save_intent_id": intent_id,
+        "operation_id": certificate["operation_id"],
+        "origin_binding": expected_origin,
+    }
+
+    assert sibling_source_ref.get().exists
+    sibling_parts = sibling_source_ref.collection("transcript_parts")
+    assert sibling_parts.document(sibling_manifest_id).get().to_dict()["ready"] is True
+    assert {row.id for row in sibling_parts.stream() if row.id != sibling_manifest_id} == sibling_part_ids
+    assert not snapshot["parts_ref"].document(snapshot["manifest_id"]).get().exists
+    remaining_parts = {row.id for row in snapshot["parts_ref"].stream()}
+    assert not remaining_parts
+
+
 def _message(message_id, text, *, sequence=None, audio=False):
     row = {
         "message_id": message_id,
@@ -333,6 +405,108 @@ def test_audio_barrier_precedes_ordered_preprocessing_analysis_and_classificatio
     assert repository.checkpoints == {20: "synthetic transcript", 30: "synthetic transcript"}
     assert [row["message_id"] for row in pipeline.contexts[0]["messages"]] == [10, 20, 30]
     assert repository.draft["source_manifest"] == original_manifest
+
+
+def test_preview_save_uses_committed_transcript_without_entering_audio_stage():
+    from services.connectors.telegram.preprocessing import preprocess_messages
+
+    message = _message(12, "forwarded caption", audio=True)
+    message.update({
+        "transcription_state": "completed",
+        "transcription_text": "the exact preview transcript",
+    })
+    repository = _Repository(messages=[message, _message(13, "ordinary text")])
+    repository.draft["_preview_save_enabled"] = True
+    events = []
+    pipeline = _Pipeline(events, receipt=_receipt(repository))
+    pipeline.preprocess = preprocess_messages
+    workflow = _workflow(repository, events, pipeline)
+
+    _run(workflow.save(
+        draft_id="draft-original", intent_id="intent-1", operation_id="operation-1",
+    ))
+
+    assert "audio:start" not in events
+    assert [row["text"] for row in pipeline.contexts[0]["messages"]] == [
+        "forwarded caption\n\nthe exact preview transcript",
+        "ordinary text",
+    ]
+
+
+def test_frozen_manifest_order_flows_through_save_audio_and_preprocessing():
+    from services.connectors.telegram.audio import TelegramAudioTranscriber
+    from services.connectors.telegram.preprocessing import preprocess_messages
+
+    # Input storage order is C/A/B; the sealed manifest has its own order
+    # A/C/B, which conflicts with intake, message IDs, and source list order.
+    messages = [
+        {**_message(30, "third", sequence=1), "reliable_author_key": "user:30",
+         "transcription_state": "not_required"},
+        {**_message(10, "first", sequence=2), "reliable_author_key": "user:10",
+         "transcription_state": "not_required"},
+        {**_message(20, "second", sequence=3), "reliable_author_key": "user:20",
+         "transcription_state": "not_required"},
+    ]
+    repository = _Repository(messages=messages)
+    repository.draft["ordered_message_ids"] = [10, 30, 20]
+    events = []
+    pipeline = _Pipeline(events, receipt=_receipt(repository))
+
+    async def preprocess(rows, *, frozen_message_ids):
+        events.append("preprocess")
+        assert [row["message_id"] for row in rows] == [10, 30, 20]
+        prepared = preprocess_messages(rows, frozen_message_ids=frozen_message_ids)
+        events.append(("prepared_ids", [
+            source_id for utterance in prepared for source_id in utterance.source_message_ids
+        ]))
+        return prepared
+
+    async def analyze(prepared, *, context):
+        pipeline.contexts.append(copy.deepcopy(context))
+        return {"items": [row["text"] for row in prepared], "context": context}
+
+    pipeline.analyze = analyze
+    workflow = _save_type()(
+        repository=repository,
+        audio_transcriber=TelegramAudioTranscriber(telegram_client=None, repository=repository),
+        context_id="telegram-context-1",
+        preprocess=preprocess,
+        analyze=pipeline.analyze,
+        classify=pipeline.classify,
+        save=pipeline.save,
+    )
+
+    _run(workflow.save(
+        draft_id="draft-original", intent_id="intent-1", operation_id="operation-1",
+    ))
+
+    assert ("prepared_ids", [10, 30, 20]) in events
+    assert [
+        source_id
+        for row in pipeline.contexts[0]["messages"]
+        for source_id in row["source_message_ids"]
+    ] == [10, 30, 20]
+    assert pipeline.saved_inputs[0]["items"] == ["first", "third", "second"]
+
+
+@pytest.mark.parametrize("frozen_ids", [[1, 2], None, "1", 1, ["1"]])
+def test_incomplete_or_malformed_frozen_sealed_input_is_rejected_before_save(frozen_ids):
+    from services.connectors.telegram.save import TelegramSaveError
+
+    repository = _Repository(messages=[_message(1, "only source")])
+    repository.draft["ordered_message_ids"] = frozen_ids
+    events = []
+    pipeline = _Pipeline(events, receipt=_receipt(repository))
+    workflow = _workflow(repository, events, pipeline)
+
+    with pytest.raises(TelegramSaveError):
+        _run(workflow.save(
+            draft_id="draft-original", intent_id="intent-1", operation_id="operation-1",
+        ))
+    assert workflow.status == {
+        "stage": "load", "state": "failed", "error_code": "invalid_input",
+    }
+    assert not events
 
 
 @pytest.mark.parametrize("empty_text", ["", " \n\t"])

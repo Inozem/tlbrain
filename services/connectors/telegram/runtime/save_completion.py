@@ -81,6 +81,39 @@ def _committed_save_proof(
 class _TelegramCommittedSaveRuntime:
     """Own sealed save execution and repair from committed completion evidence."""
 
+    async def complete_numbered_retry_from_shared_proof(
+        self, context_id: str, operation: Any, lease: Any, *, intent_id: str,
+    ) -> QueueOperationState:
+        """Finish only local certificate/cleanup work for an exact shared retry."""
+        from services.connectors.telegram.runtime.runtime import _offload
+
+        operation_id = _get(operation, "operation_id")
+        if not isinstance(operation_id, str):
+            return QueueOperationState.FAILED
+        binding = await _offload(self._captured_binding, context_id, operation)
+        if not binding or binding[1] != intent_id:
+            return QueueOperationState.FAILED
+        draft_id = binding[0]
+        ledger = self._ledger(context_id, operation_id, lease)
+        repository = FirestoreTelegramSaveRepository(
+            self.repository, context_id=context_id, operation_id=operation_id,
+            owner=_get(lease, "owner"), fence=_get(lease, "fence"), clock=self.clock,
+            ledger=ledger,
+        )
+        if not await self._recover_completed_save(
+            repository, context_id, draft_id, operation_id, intent_id, lease,
+        ):
+            return QueueOperationState.RUNNING
+        certificate = await _offload(
+            repository._load_current_completion_certificate, context_id,
+        )
+        if certificate is None:
+            return QueueOperationState.RUNNING
+        cleaned = await TelegramDraftCleanup(repository=repository).cleanup(
+            context_id=context_id, certificate=certificate,
+        )
+        return QueueOperationState.COMPLETED if cleaned else QueueOperationState.RUNNING
+
     async def save_draft(self, context_id: str, operation: Any, lease: Any, *,
                          retry_governor: Any = None) -> QueueOperationState:
         from services.connectors.telegram.runtime.runtime import _offload

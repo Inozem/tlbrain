@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 
 import httpx
 import pytest
 
 from services.connectors.telegram.client import TelegramAPIError, TelegramClient
 from services.connectors.telegram.formatting import rich_markdown_safe_chunk_indices
+from tests.fixtures.telegram_audio_media import (
+    BOUNDARY_SAMPLE_MIME_TYPE, MAX_AUDIO_BYTES, OGG_OPUS, size_boundary_sample,
+)
 
 
 pytestmark = pytest.mark.offline
@@ -17,10 +21,55 @@ TOKEN = "synthetic-secret-token"
 API = "https://api.telegram.org"
 
 
+class _CountingChunks(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.read_count = 0
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.read_count += 1
+            yield chunk
+
+    async def aclose(self):
+        return None
+
+
+class _FailingCloseChunks(_CountingChunks):
+    async def aclose(self):
+        raise httpx.ReadError(f"close failed: https://api.telegram.org/file/bot{TOKEN}/secret")
+
+
 def _client(handler, *, timeout=30):
     transport = httpx.MockTransport(handler)
     http = httpx.AsyncClient(transport=transport)
     return TelegramClient(TOKEN, http_client=http, timeout=timeout), http
+
+
+def _run_local(awaitable):
+    if __import__("os").name != "nt":
+        return asyncio.run(awaitable)
+    old_pair = socket.socketpair
+    pairs = []
+
+    def datagram_pair(*_args, **_kwargs):
+        reader = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        writer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        reader.bind(("127.0.0.1", 0))
+        writer.bind(("127.0.0.1", 0))
+        writer.connect(reader.getsockname())
+        reader.connect(writer.getsockname())
+        pairs.append((reader, writer))
+        return reader, writer
+
+    socket.socketpair = datagram_pair
+    try:
+        return asyncio.run(awaitable, loop_factory=asyncio.SelectorEventLoop)
+    finally:
+        socket.socketpair = old_pair
+        for reader, writer in pairs:
+            reader.close()
+            writer.close()
 
 
 def test_send_edit_and_get_file_use_fixed_origin_and_single_http_attempts():
@@ -56,6 +105,102 @@ def test_send_edit_and_get_file_use_fixed_origin_and_single_http_attempts():
     assert all(request.url.scheme == "https" and request.url.host == "api.telegram.org" for request in requests)
     assert all(TOKEN in request.url.path for request in requests)
     assert requests[0].content == b'{"chat_id":10,"text":"hello","message_thread_id":7}'
+
+
+def test_native_reply_uses_confirmed_target_and_rejects_only_exact_missing_target():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 12}})
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.send_message(10, "transcript", reply_to_message_id=126)
+        finally:
+            await http.aclose()
+
+    _run_local(run())
+    assert requests[0].content == (
+        b'{"chat_id":10,"text":"transcript","reply_parameters":'
+        b'{"message_id":126,"allow_sending_without_reply":false}}'
+    )
+
+    for description in (
+        "Bad Request: replied message not found",
+        "Bad Request: message to be replied not found",
+    ):
+        def missing_handler(request, description=description):
+            return httpx.Response(200, json={
+                "ok": False, "error_code": 400, "description": description,
+            })
+
+        async def missing():
+            client, http = _client(missing_handler)
+            try:
+                with pytest.raises(TelegramAPIError) as caught:
+                    await client.send_message(10, "transcript", reply_to_message_id=126)
+                assert caught.value.category == "reply_target_missing"
+            finally:
+                await http.aclose()
+
+        _run_local(missing())
+
+
+def test_reply_target_missing_classifier_does_not_match_other_errors_or_non_reply_sends():
+    def handler(request):
+        return httpx.Response(400, json={
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: message to be replied not found: additional detail",
+        })
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            with pytest.raises(TelegramAPIError) as caught:
+                await client.send_message(10, "plain")
+            assert caught.value.category == "provider_error"
+            with pytest.raises(TelegramAPIError) as caught:
+                await client.send_message(10, "reply", reply_to_message_id=126)
+            assert caught.value.category == "provider_error"
+        finally:
+            await http.aclose()
+
+    _run_local(run())
+
+
+def test_missing_reply_requires_exact_http_400_error_envelope_without_retry_after():
+    def missing_handler(request):
+        return httpx.Response(400, json={
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: message to be replied not found",
+        })
+
+    def rate_limited_handler(request):
+        return httpx.Response(400, json={
+            "ok": False, "error_code": 400,
+            "description": "Bad Request: message to be replied not found",
+            "parameters": {"retry_after": 4},
+        })
+
+    async def run():
+        client, http = _client(missing_handler)
+        try:
+            with pytest.raises(TelegramAPIError) as caught:
+                await client.send_message(10, "reply", reply_to_message_id=126)
+            assert caught.value.category == "reply_target_missing"
+        finally:
+            await http.aclose()
+        client, http = _client(rate_limited_handler)
+        try:
+            with pytest.raises(TelegramAPIError) as caught:
+                await client.send_message(10, "reply", reply_to_message_id=126)
+            assert caught.value.category == "rate_limited"
+        finally:
+            await http.aclose()
+
+    _run_local(run())
 
 
 def test_rich_send_and_edit_use_native_payload_without_parse_mode():
@@ -266,8 +411,10 @@ def test_download_uses_only_validated_get_file_path_and_returns_memory_payload()
     def handler(request):
         requests.append(request)
         if request.url.path.startswith("/bot"):
-            return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
-        return httpx.Response(200, content=b"audio", headers={"content-type": "audio/ogg; charset=binary"})
+            return httpx.Response(200, json={
+                "ok": True, "result": {"file_path": "voice/clip.ogg", "file_size": 4},
+            })
+        return httpx.Response(200, content=OGG_OPUS, headers={"content-type": "audio/ogg; charset=binary"})
 
     async def run():
         client, http = _client(handler)
@@ -279,12 +426,65 @@ def test_download_uses_only_validated_get_file_path_and_returns_memory_payload()
             await http.aclose()
 
     result = asyncio.run(run())
-    assert result == {"data": b"audio", "mime_type": "audio/ogg", "size": 5}
+    assert {key: result[key] for key in ("data", "mime_type", "size")} == {
+        "data": OGG_OPUS, "mime_type": "audio/ogg", "size": len(OGG_OPUS),
+    }
+    assert result["response_mime_type"] == "audio/ogg; charset=binary"
+    assert result["extension"] == ".ogg"
+    assert result["file_size"] == 4
+    assert result["content_length"] == len(OGG_OPUS)
     assert len(requests) == 2
     assert requests[0].url.path.endswith("/getFile")
     assert requests[1].url.path == f"/file/bot{TOKEN}/voice/clip.ogg"
     assert TOKEN not in repr(result)
     assert "url" not in result and "temporary_url" not in result
+
+
+def test_download_audio_maps_stream_close_failure_without_exposing_url():
+    def handler(request):
+        if request.url.path.startswith("/bot"):
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
+        return httpx.Response(
+            200, stream=_FailingCloseChunks([OGG_OPUS]), headers={"content-type": "audio/ogg"},
+        )
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    with pytest.raises(TelegramAPIError) as caught:
+        asyncio.run(run())
+    assert caught.value.category == "transport"
+    assert TOKEN not in str(caught.value)
+    assert "https://" not in str(caught.value)
+
+
+def test_streamed_429_keeps_bounded_json_retry_after_despite_content_encoding_header():
+    retry_body = b'{"ok":false,"error_code":429,"parameters":{"retry_after":17}}'
+
+    def handler(request):
+        if request.url.path.startswith("/bot"):
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
+        return httpx.Response(
+            429, stream=_CountingChunks([retry_body]), headers={
+                "content-type": "application/json", "content-encoding": "gzip",
+            },
+        )
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    with pytest.raises(TelegramAPIError) as caught:
+        asyncio.run(run())
+    assert caught.value.category == "rate_limited"
+    assert caught.value.retry_after == 17
 
 
 @pytest.mark.parametrize("use_async_guard", [False, True])
@@ -297,7 +497,7 @@ def test_download_audio_checks_call_local_guard_around_get_file(use_async_guard,
         requests.append(request)
         if request.method == "POST":
             return httpx.Response(200, json={"ok": True, "result": {"file_path": "voice/clip.ogg"}})
-        return httpx.Response(200, content=b"audio", headers={"content-type": "audio/ogg"})
+        return httpx.Response(200, content=OGG_OPUS, headers={"content-type": "audio/ogg"})
 
     async def run():
         client, http = _client(handler)
@@ -320,6 +520,79 @@ def test_download_audio_checks_call_local_guard_around_get_file(use_async_guard,
     asyncio.run(run())
     assert len(requests) == (0 if stop_at == "before_get_file" else 1)
     assert checks == ([0] if stop_at == "before_get_file" else [0, 1])
+
+
+def test_download_audio_rejects_declared_oversize_before_fetching_file_bytes():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "ok": True,
+            "result": {"file_path": "voice/large.ogg", "file_size": MAX_AUDIO_BYTES + 1},
+        })
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    with pytest.raises(TelegramAPIError):
+        asyncio.run(run())
+    assert [request.url.path.rsplit("/", 1)[-1] for request in requests] == ["getFile"]
+
+
+def test_download_audio_accepts_exactly_twenty_mib():
+    data = size_boundary_sample(MAX_AUDIO_BYTES)
+
+    def handler(request):
+        if request.url.path.startswith("/bot"):
+            return httpx.Response(200, json={"ok": True, "result": {
+                "file_path": "voice/max.ogg", "file_size": MAX_AUDIO_BYTES,
+            }})
+        return httpx.Response(200, content=data, headers={"content-type": BOUNDARY_SAMPLE_MIME_TYPE})
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            return await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    result = asyncio.run(run())
+    assert len(result["data"]) == MAX_AUDIO_BYTES
+    assert result["size"] == MAX_AUDIO_BYTES
+
+
+@pytest.mark.parametrize("header", ["", str(MAX_AUDIO_BYTES + 1)])
+def test_download_audio_stops_at_first_byte_over_limit(header):
+    requests = []
+    stream = _CountingChunks([b"a" * MAX_AUDIO_BYTES, b"b", b"must-not-be-read"])
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path.startswith("/bot"):
+            return httpx.Response(200, json={
+                "ok": True, "result": {"file_path": "voice/chunked.ogg"},
+            })
+        headers = {"content-type": "audio/ogg"}
+        if header:
+            headers["content-length"] = header
+        return httpx.Response(200, headers=headers, stream=stream)
+
+    async def run():
+        client, http = _client(handler)
+        try:
+            await client.download_audio("provider-file-id")
+        finally:
+            await http.aclose()
+
+    with pytest.raises(TelegramAPIError):
+        asyncio.run(run())
+    assert len(requests) == 2
+    assert stream.read_count == (0 if header else 2)
 
 
 @pytest.mark.parametrize("path", ["../secret", "/foreign/path", "https://evil.test/file", "a%2f..%2fsecret", "a\\b"])

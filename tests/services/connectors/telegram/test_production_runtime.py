@@ -1484,6 +1484,106 @@ def test_default_app_composer_annotation_then_save_runs_canonical_pipeline_and_w
                 )
 
 
+@pytest.mark.offline
+def test_default_app_audio_preview_reaches_real_save_callback_from_stored_text(
+    firestore_fake, sdk_fakes, monkeypatch, caplog,
+):
+    """Default intake recovers failed audio before accepting a fresh Save control."""
+    from tests.services.connectors.telegram.test_audio_preview import (
+        _PreviewSystem, _accepted_draft, _forward, _queue_transcript,
+    )
+    from tests.services.connectors.telegram.test_audio_resend import (
+        _button_data, _callback, _drain_new_durable_work, _send_message_for_source,
+    )
+
+    system = _PreviewSystem(
+        firestore_fake=firestore_fake, sdk_fakes=sdk_fakes, monkeypatch=monkeypatch,
+    )
+    app = system.add_default_runtime_app()
+    accepted = system.webhook(app, _forward(
+        951, 1951, kind="audio", file_id="default-runtime-audio",
+    ))
+    assert accepted.status_code == 200, accepted.text
+    context_id, draft_id = _accepted_draft(system, [951])
+    draft = system.repository.get_draft(context_id, draft_id)
+    source_task = system.source_task(951)
+    assert draft["audio_preview_version"] == 1 and source_task is not None
+
+    first_ack = next(item["body"] for item in system.tasks
+                     if item["body"].get("notification_id")
+                     and system.repository.get_notification(item["body"]["notification_id"])
+                     .get("draft_id") == draft_id)
+    acked = system.deliver(first_ack["outbox_id"], app)
+    assert acked.status_code == 200, acked.text
+    for _attempt in range(3):
+        sdk_fakes.gemini.queue(
+            "generate_content", error=RuntimeError("synthetic retryable audio failure"),
+        )
+    processed = asyncio.run(system.post(app, "/internal/dispatch", source_task))
+    assert processed.status_code == 200, processed.text
+    assert processed.json()["status"] == "terminal_failure"
+    system.drain_deliveries()
+
+    failure_prompt, prompt_id = _send_message_for_source(system, 951)
+    retry_callback = _callback(
+        callback_id="default-runtime-retry", update_id=1952,
+        data=_button_data(failure_prompt, "Retry transcription"),
+        message_id=prompt_id,
+    )
+    retry_start = len(system.tasks)
+    assert system.webhook(app, retry_callback).status_code == 200
+    assert system.webhook(app, {**retry_callback, "update_id": 1953}).status_code == 200
+    _queue_transcript(sdk_fakes, "Committed default runtime transcript")
+    _drain_new_durable_work(system, app, retry_start)
+    retry_task = system.source_task(951)
+    assert retry_task is not None
+    retried = asyncio.run(system.post(app, "/internal/dispatch", retry_task))
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["status"] in {"completed", "noop"}
+    system.drain_deliveries()
+    assert retry_start < len(system.tasks)
+
+    stored = system.repository.list_messages(context_id, draft_id)[0]
+    assert stored["transcription_text"] == "Committed default runtime transcript"
+    assert any(row["text"] == "Committed default runtime transcript"
+               for row in system.replies_to(951))
+    assert len([request for request in system.audio_requests
+                if request[0] == "getFile"]) == 1
+    assert len([event for event in sdk_fakes.trace
+                if event.get("boundary") == "gemini"
+                and event.get("operation") == "generate_content"]) == 4
+
+    card = system.latest_card(context_id)
+    assert card is not None and card.get("receipt_control_token")
+    assert card["reply_markup"]["inline_keyboard"][0][0]["text"] == "Save"
+    callback = {"update_id": 1954, "callback_query": {
+        "id": "default-audio-save", "from": {"id": 7},
+        "data": card["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+        "message": {"message_id": card["message_id"], "date": 1_793_000_100,
+                    "chat": {"id": 77, "type": "private"},
+                    "message_thread_id": 5},
+    }}
+    saved = system.webhook(app, callback)
+    assert saved.status_code == 200, saved.text
+    accepted_saves = [item["body"] for item in system.tasks
+                      if item["body"].get("target_kind") == "telegram_dispatch"
+                      and item["body"].get("operation_id", "").startswith("tgop-")
+                      and not item["body"].get("notification_id")]
+    assert len(accepted_saves) == 1
+    commands = [row.to_dict() for row in system.db.collection("telegram_sessions")
+                .document(context_id).collection("commands").stream()]
+    save_command = next(row for row in commands if row.get("update_id") == 1954)
+    assert save_command["action_metadata"]["action"] == "receipt_save"
+    assert save_command["action_metadata"]["draft_id"] == draft_id
+    assert save_command["cutoff_message_ids"] == [951]
+    retry_token = retry_callback["callback_query"]["data"]
+    assert "synthetic retryable audio failure" not in caplog.text
+    assert "Committed default runtime transcript" not in caplog.text
+    assert retry_token not in caplog.text
+    assert not [event for event in sdk_fakes.trace
+                if event.get("boundary") in {"drive", "docs", "qdrant"}]
+
+
 @pytest.mark.parametrize("selected_kind", ["search", "document"])
 @pytest.mark.parametrize("selector", ["correct_number", "none", "unknown_number"])
 def test_default_app_later_annotation_targets_accepted_draft_independent_of_focus(

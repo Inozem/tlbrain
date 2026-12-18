@@ -58,7 +58,11 @@ class TelegramDraftCleanup:
         authorized = await _await(self.repository.authorize_cleanup(context_id, certificate))
         if authorized is not True:
             return False
-        await self._delete_source_pages(context_id, draft_id)
+        # The managed adapter purges text parts and removes each certified source
+        # page together, preserving the established source -> prepared -> payload
+        # cleanup order. Lightweight legacy repositories keep the old page seam.
+        if await self._delete_source_pages(context_id, draft_id, certificate) is not True:
+            return False
         await self._delete_prepared_pages(context_id, draft_id)
         purge = getattr(self.repository, "cleanup_temporary_save_payloads", None)
         if callable(purge) and await _await(purge(context_id, certificate)) is not True:
@@ -66,15 +70,35 @@ class TelegramDraftCleanup:
         finalized = await _await(self.repository.finalize_cleanup(context_id, certificate))
         return finalized is True
 
-    async def _delete_source_pages(self, context_id: str, draft_id: str) -> None:
+    async def _delete_source_pages(
+        self, context_id: str, draft_id: str, certificate: Any,
+    ) -> bool:
         """Delete the first remaining source page until the source set is empty."""
+        list_certified = getattr(self.repository, "list_certified_source_pages", None)
+        delete_certified = getattr(self.repository, "cleanup_certified_source_page", None)
+        if callable(list_certified) and callable(delete_certified):
+            cursor = None
+            while True:
+                page, next_cursor = await _await(list_certified(
+                    context_id, certificate, cursor=cursor, limit=self.page_size,
+                ))
+                if page is None:
+                    return False
+                if not page:
+                    if next_cursor is not None and next_cursor != cursor:
+                        cursor = next_cursor
+                        continue
+                    return True
+                if await _await(delete_certified(context_id, certificate, page)) is not True:
+                    return False
+                cursor = next_cursor
         while True:
             list_kwargs = {"cursor": None, "limit": self.page_size}
             if _accepts(self.repository.list_manifest_pages, "context_id"):
                 list_kwargs["context_id"] = context_id
             page, _ = await _await(self.repository.list_manifest_pages(draft_id, **list_kwargs))
             if not page:
-                return
+                return True
             delete_kwargs = {"context_id": context_id} if _accepts(
                 self.repository.delete_draft_page, "context_id",
             ) else {}

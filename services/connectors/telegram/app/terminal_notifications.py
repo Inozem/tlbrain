@@ -19,8 +19,8 @@ def terminal_lifecycle_status(state: str, completion_confirmed: bool) -> tuple[s
 
 def _load_terminal_notification_draft(
     client: Any, context_id: str, operation_id: str,
-) -> tuple[dict[str, Any], int] | None:
-    """Resolve the persisted command draft and its public dialog number."""
+) -> tuple[dict[str, Any], int, bool] | None:
+    """Resolve the draft, dialog number, and ordinary-save status."""
     from services.connectors.telegram.repository import SESSIONS
     from services.connectors.telegram.repository._common import _document_ref
 
@@ -28,7 +28,8 @@ def _load_terminal_notification_draft(
     queue_operation = context_ref.collection("operations").document(operation_id).get()
     if not queue_operation.exists:
         return None
-    input_ref = (queue_operation.to_dict() or {}).get("input_ref")
+    operation_data = queue_operation.to_dict() or {}
+    input_ref = operation_data.get("input_ref")
     if not isinstance(input_ref, str):
         return None
     command = _document_ref(client, input_ref).get()
@@ -44,7 +45,9 @@ def _load_terminal_notification_draft(
     dialog_number = draft.get("dialog_number")
     if type(dialog_number) is not int or dialog_number < 1:
         return None
-    return draft, dialog_number
+    route = operation_data.get("route_control")
+    numbered_retry = isinstance(route, dict) and route.get("kind") == "retry"
+    return draft, dialog_number, not numbered_retry
 
 
 def _load_completion_certificate(
@@ -264,6 +267,7 @@ def _persist_terminal_notification(
     client: Any, record: Any, dialog_number: int, operation: Any,
     completion_confirmed: bool, folder_path: str | None,
     classification_outcome: str | None = None,
+    *, document_link_required: bool = False,
 ) -> str:
     """Build the terminal message and create its idempotent notification ledger entry."""
     from services.connectors.telegram.notifications import (
@@ -288,6 +292,8 @@ def _persist_terminal_notification(
         failures=error_details.get("failures"),
         sanitized_message=error_details.get("sanitized_message"),
         title=operation.title if completion_confirmed else None,
+        document_id=operation.doc_id if completion_confirmed and document_link_required else None,
+        document_link_required=completion_confirmed and document_link_required,
     )
     body = build_lifecycle_body(lifecycle=lifecycle)
     notification_id = "tg" + kind + "-" + hashlib.sha256(record.operation_id.encode("utf-8")).hexdigest()
@@ -350,11 +356,13 @@ def update_terminal_notification(record: Any) -> str | None:
     draft_details = _load_terminal_notification_draft(client, record.context_id, record.operation_id)
     if draft_details is None:
         return None
-    draft, dialog_number = draft_details
+    draft, dialog_number, ordinary_save = draft_details
+    from services.connectors.telegram.notifications import is_preview_v1_draft
+    document_link_required = ordinary_save and is_preview_v1_draft(draft)
     completion_confirmed, folder_path, classification_outcome = _verified_completion_details(
         client, operation, record.operation_id, draft,
     )
     return _persist_terminal_notification(
         client, record, dialog_number, operation, completion_confirmed, folder_path,
-        classification_outcome,
+        classification_outcome, document_link_required=document_link_required,
     )

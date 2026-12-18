@@ -28,6 +28,7 @@ import httpx
 import httplib2
 import requests
 from fastembed import SparseTextEmbedding as RealSparseTextEmbedding
+from google.genai import types
 from google.genai import client as genai_client_module
 from googleapiclient import discovery as _discovery_module
 from googleapiclient.discovery import build as _REAL_DISCOVERY_BUILD
@@ -168,6 +169,25 @@ class _Boundary:
 
     def set_vectors(self, text: str, indices: list[int], values: list[float]) -> None:
         self.api.set_sparse_vector(text, indices, values)
+
+
+def is_audio_generation_trace(event: dict[str, Any]) -> bool:
+    """Identify transcription calls by their audio part, since Flash-Lite is shared."""
+    if event.get("boundary") != "gemini" or event.get("operation") != "generate_content":
+        return False
+
+    contents = event.get("arguments", {}).get("contents")
+    if not isinstance(contents, types.Part):
+        return False
+    inline = contents.inline_data
+    if inline is not None:
+        return isinstance(inline.mime_type, str) and inline.mime_type.startswith("audio/")
+    file_data = contents.file_data
+    return (
+        file_data is not None
+        and isinstance(file_data.mime_type, str)
+        and file_data.mime_type.startswith("audio/")
+    )
 
 
 sdk_fakes = SDKFakes()

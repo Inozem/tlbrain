@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
@@ -34,6 +35,10 @@ from services.connectors.telegram.repository._common import (
     _receipt_result,
     _source_data,
     _aware,
+)
+from services.connectors.telegram.source_order import (
+    TELEGRAM_RECEIVED_MESSAGE_ID_V1,
+    original_order_key,
 )
 
 @dataclass(slots=True)
@@ -80,6 +85,7 @@ class _ForwardPreparation:
     additional_outbox_ids: tuple[str, ...] = ()
     receipt_close_task: Any | None = None
     receipt_group_new: bool = False
+    audio_source_task: Any | None = None
 
 
 @dataclass(slots=True)
@@ -510,6 +516,11 @@ def _prepare_receipt_group(
             if previous_data is not None and not _receipt_control_is_active(previous_data):
                 previous_ref, previous_data = None, None
 
+    same_card_control_token = None
+    if (accepted and draft.data.get("audio_preview_version") == 1
+            and isinstance(notification.get("receipt_control_token"), str)):
+        same_card_control_token = notification.get("receipt_control_token")
+
     deadline = now + timedelta(seconds=RECEIPT_TEXT_QUIET_SECONDS)
     accepted_ids = list(existing_group.get("accepted_message_ids", []))
     source_message_ids = list(existing_group.get("source_message_ids", []))
@@ -642,6 +653,34 @@ def _prepare_receipt_group(
         schedule_at=deadline, now=now, context_id=context_id,
         notification_id=notification_id,
     )
+    superseded_control_refs: list[Any] = []
+    if accepted and draft.data.get("audio_preview_version") == 1:
+        candidates: dict[str, str] = {}
+        if isinstance(same_card_control_token, str):
+            candidates[same_card_control_token] = notification_id
+        if previous_data is not None:
+            previous_token = previous_data.get("receipt_control_token")
+            previous_card_id = previous_data.get("notification_id")
+            if isinstance(previous_token, str) and isinstance(previous_card_id, str):
+                candidates[previous_token] = previous_card_id
+        loaded_controls = []
+        for token, card_id in candidates.items():
+            control_ref = _document_ref(
+                client, f"{SESSIONS}/{context_id}/receipt_controls/{token}",
+            )
+            control_snapshot = control_ref.get(transaction=transaction)
+            control = control_snapshot.to_dict() or {} if control_snapshot.exists else {}
+            loaded_controls.append((control_ref, control, token, card_id))
+        for control_ref, control, token, card_id in loaded_controls:
+            if (control.get("state") == "active" and control.get("token") == token
+                    and control.get("context_id") == context_id
+                    and control.get("draft_id") == draft.draft_id
+                    and control.get("notification_id") == card_id
+                    and control.get("action") in {"save", "preview_retry"}
+                    and isinstance(control.get("composition_sha256"), str)):
+                superseded_control_refs.append(control_ref)
+        for control_ref in superseded_control_refs:
+            transaction.update(control_ref, {"state": "superseded", "superseded_at": now})
     if selection.transport_alias_ref is not None:
         alias_row = dict(selection.transport_alias_data or {})
         previous_ids = alias_row.get("group_ids", alias_row.get("group_id", []))
@@ -877,6 +916,7 @@ def _select_forward_draft(
     thread_id: int | None,
     topic_name: str | None,
     now: datetime,
+    audio_preview_enabled: bool = False,
 ) -> _ForwardDraft:
     """Select a collecting draft or allocate a new dialog and draft."""
     if loaded.active_ref is not None:
@@ -896,7 +936,13 @@ def _select_forward_draft(
         raise RuntimeError("dialog allocator points at an existing dialog")
     draft_data = _draft_data(TelegramDraft(
         draft_id, dialog_number, TelegramDraftState.COLLECTING, conversation_id, now,
+        order_version=TELEGRAM_RECEIVED_MESSAGE_ID_V1,
     ))
+    if audio_preview_enabled:
+        # The production intake composition opts in new drafts atomically with
+        # allocation. Direct repository callers remain compatible with drafts
+        # created before the application enabled previews.
+        draft_data["audio_preview_version"] = 1
     context.update({"chat_id": chat_id, "thread_id": thread_id,
                     "active_draft_id": draft_id, "draft_status": "collecting",
                     "next_dialog_number": dialog_number + 1, "updated_at": now})
@@ -917,6 +963,8 @@ def _build_forward_source(
     transcription_state: TelegramTranscriptionState,
     now: datetime,
     original_date: datetime | None,
+    order_version: str | None,
+    transport_timestamp: int | None,
 ) -> TelegramSourceMessage:
     """Build the durable normalized source-message record."""
     return TelegramSourceMessage(
@@ -930,11 +978,17 @@ def _build_forward_source(
         caption=message.get("caption"), audio_file_id=message.get("audio_file_id"),
         audio_file_unique_id=message.get("audio_file_unique_id"),
         audio_mime_type=message.get("audio_mime_type"),
+        audio_file_extension=message.get("audio_file_extension"),
         audio_file_size=message.get("audio_file_size"),
         transcription_state=transcription_state,
         transcription_text=message.get("transcription_text"),
         transcription_ref=message.get("transcription_ref"),
         transcription_error=message.get("transcription_error"),
+        original_order_key=(original_order_key(message_id)
+                            if order_version == TELEGRAM_RECEIVED_MESSAGE_ID_V1 else None),
+        telegram_sent_at=(datetime.fromtimestamp(transport_timestamp, tz=timezone.utc)
+                          if (order_version == TELEGRAM_RECEIVED_MESSAGE_ID_V1
+                              and transport_timestamp is not None) else None),
     )
 
 
@@ -952,16 +1006,20 @@ def _prepare_forward_persistence(
     intake_sequence: int,
     transcription_state: TelegramTranscriptionState,
     original_date: datetime | None,
+    transport_timestamp: int | None,
     now: datetime,
     notification_id: str,
     outbox_id: str,
     receipt_work: _ReceiptGroupPreparation,
+    audio_source_task: Any | None = None,
 ) -> _ForwardPreparation:
     """Read message and delivery identities before creating any transaction writes."""
     source = _build_forward_source(
         message, message_id=message_id, intake_sequence=intake_sequence,
         transcription_state=transcription_state, now=now,
         original_date=original_date,
+        order_version=draft.data.get("order_version"),
+        transport_timestamp=transport_timestamp,
     )
     return _ForwardPreparation(
         source, message_ref, receipt_work.notification_ref, receipt_work.notification,
@@ -972,8 +1030,9 @@ def _prepare_forward_persistence(
         receipt_work.group_ref, receipt_work.group,
         receipt_work.previous_notification_ref, receipt_work.previous_notification,
         ((*receipt_work.additional_outbox_ids, receipt_work.close_task.outbox_id)
-         if receipt_work.initial_task is not None else receipt_work.additional_outbox_ids),
-        receipt_work.close_task, receipt_work.is_new,
+         if receipt_work.initial_task is not None else receipt_work.additional_outbox_ids)
+        + ((audio_source_task[2].outbox_id,) if audio_source_task is not None else ()),
+        receipt_work.close_task, receipt_work.is_new, audio_source_task,
     )
 
 
@@ -987,6 +1046,7 @@ def _persist_accepted_forward(
     draft: _ForwardDraft,
     context: dict[str, Any],
     source: TelegramSourceMessage,
+    audio_source_task: Any | None,
     update_id: int,
     context_id: str,
     chat_id: int,
@@ -1030,7 +1090,21 @@ def _persist_accepted_forward(
             "updated_at": now,
         })
         transaction.set(previous_notification_ref, previous_notification)
-    transaction.set(message_ref, _source_data(source))
+    source_data = _source_data(source)
+    if audio_source_task is not None:
+        source_data.update({
+            "input_epoch": 1,
+            "audio_input_state": "pending",
+            "latest_input_message_id": source.message_id,
+            "audio_processing": {"fence": 0},
+        })
+        write_prepared_outbox_record(transaction, audio_source_task)
+    # Keep the acceptor identity with the logical source so later recovery
+    # controls can validate the original submitter without consulting whichever
+    # receipt group happens to be open at callback time.
+    if draft.data.get("audio_preview_version") == 1:
+        source_data["intake_user_id"] = receipt_group.get("owner_user_id")
+    transaction.set(message_ref, source_data)
     draft.data["ordered_message_ids"] = list(draft.data.get("ordered_message_ids", [])) + [message_id]
     transaction.set(draft.ref, draft.data)
     if ingress_binding_ref is not None and ingress_binding is not None:
@@ -1207,11 +1281,17 @@ class _TelegramIntakeMixin:
         for field_name in (
             "reliable_author_key", "display_speaker", "text", "caption", "audio_file_id",
             "audio_file_unique_id", "audio_mime_type", "transcription_text",
+            "audio_file_extension",
             "transcription_ref", "transcription_error",
         ):
             value = message.get(field_name)
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{field_name} must be a string or None")
+        extension = message.get("audio_file_extension")
+        if (extension is not None
+                and (not isinstance(extension, str)
+                     or re.fullmatch(r"\.[A-Za-z0-9]{1,16}", extension) is None)):
+            raise ValueError("audio_file_extension must be a short file suffix or None")
         try:
             transcription_state = TelegramTranscriptionState(
                 message.get("transcription_state", TelegramTranscriptionState.NOT_REQUIRED)
@@ -1243,6 +1323,7 @@ class _TelegramIntakeMixin:
                 context_id=context_id, update_id=update_id,
                 chat_id=chat_id, thread_id=thread_id,
                 topic_name=topic_name, now=now,
+                audio_preview_enabled=bool(getattr(self, "audio_preview_enabled", False)),
             )
             message_ref = _document_ref(
                 self.client,
@@ -1250,6 +1331,21 @@ class _TelegramIntakeMixin:
             )
             if message_ref.get(transaction=transaction).exists:
                 raise ValueError("message ID already exists in the active draft")
+            audio_source_task = None
+            if draft.data.get("audio_preview_version") == 1 and message.get("audio_file_id"):
+                from services.connectors.telegram.repository._audio_preview import audio_source_operation_id
+
+                input_epoch = 1
+                operation_id = audio_source_operation_id(
+                    context_id, draft.draft_id, message_id, input_epoch,
+                )
+                source_outbox_id = "tg-preview-source-" + operation_id.removeprefix("tgaudio-")
+                audio_source_task = prepare_outbox_record_in_transaction(
+                    self.client, transaction, source_outbox_id,
+                    target_kind=OutboxTargetKind.TELEGRAM_DISPATCH,
+                    generation=input_epoch, schedule_at=now, now=now,
+                    operation_id=operation_id, context_id=context_id,
+                )
             receipt_work = _prepare_receipt_group(
                 self.client, transaction, context_id=context_id,
                 context=loaded.data, draft=draft, update_id=update_id,
@@ -1271,15 +1367,17 @@ class _TelegramIntakeMixin:
                 delivery_thread_id=loaded.data.get("thread_id"),
                 intake_sequence=intake_sequence,
                 transcription_state=transcription_state,
-                original_date=original_date, now=now,
+                original_date=original_date, transport_timestamp=transport_timestamp, now=now,
                 notification_id=notification_id, outbox_id=outbox_id,
                 receipt_work=receipt_work,
+                audio_source_task=audio_source_task,
             )
             return _persist_accepted_forward(
                 transaction, receipt_ref=receipt_ref, context_ref=context_ref,
                 message_ref=prepared.message_ref,
                 notification_ref=prepared.notification_ref,
                 draft=draft, context=loaded.data, source=prepared.source,
+                audio_source_task=prepared.audio_source_task,
                 update_id=update_id, context_id=context_id,
                 chat_id=chat_id, thread_id=thread_id, topic_name=topic_name,
                 intake_sequence=intake_sequence, message_id=message_id, now=now,

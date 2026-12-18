@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from services.connectors.telegram.commands import parse_command
+from services.connectors.telegram.audio_formats import normalize_audio_extension
 from services.connectors.telegram.contexts import (
     message_topic_name,
     normalize_thread_id,
@@ -32,6 +33,8 @@ def _transport_timestamp(message: Mapping[str, Any]) -> int | None:
 
 
 _SAVE_CALLBACK = re.compile(r"^s:([A-Za-z0-9_-]{1,48})$")
+_PREVIEW_RETRY_CALLBACK = re.compile(r"^rp:([A-Za-z0-9_-]{1,48})$")
+_AUDIO_RECOVERY_CALLBACK = re.compile(r"^ar:([A-Za-z0-9_-]{1,64})$")
 
 
 def _telegram_date(value: Any) -> datetime | None:
@@ -99,6 +102,7 @@ def normalize_forward(message: Mapping[str, Any]) -> dict[str, Any]:
         "audio_file_id": audio.get("file_id") if isinstance(audio.get("file_id"), str) else None,
         "audio_file_unique_id": audio.get("file_unique_id") if isinstance(audio.get("file_unique_id"), str) else None,
         "audio_mime_type": audio.get("mime_type") if isinstance(audio.get("mime_type"), str) else None,
+        "audio_file_extension": normalize_audio_extension(audio.get("file_name")),
         "audio_file_size": _integer(audio.get("file_size")),
         "transcription_state": "pending" if audio else "not_required",
     }
@@ -131,6 +135,14 @@ class TelegramIntake:
             return None
         message, update_id, chat_id, user_id, thread_id = context
 
+        recovery_handled, recovery_result = self._route_audio_recovery_reply(
+            message, update_id=update_id, chat_id=chat_id,
+            user_id=user_id, thread_id=thread_id,
+        )
+        if recovery_handled:
+            self._publish_if_accepted(recovery_result)
+            return recovery_result
+
         handled, result = self._route_topic_event(
             message, update_id=update_id, chat_id=chat_id, thread_id=thread_id
         )
@@ -152,7 +164,56 @@ class TelegramIntake:
             thread_id=thread_id
         )
 
+    def _route_audio_recovery_reply(
+        self, message: Mapping[str, Any], *, update_id: int, chat_id: int,
+        user_id: int, thread_id: int | None,
+    ) -> tuple[bool, Any]:
+        """Consume replies to known recovery prompts before normal intake routing."""
+        reply = message.get("reply_to_message")
+        if not isinstance(reply, Mapping):
+            return False, None
+        prompt_id = _integer(reply.get("message_id"))
+        if prompt_id is None or prompt_id <= 0:
+            return False, None
+        audio = message.get("voice") or message.get("audio")
+        if not isinstance(audio, Mapping):
+            return False, None
+        reply_chat = reply.get("chat")
+        reference_valid = not (
+            reply_chat is not None
+            and (not isinstance(reply_chat, Mapping)
+                 or _integer(reply_chat.get("id")) != chat_id
+                 or (reply_chat.get("type") is not None
+                     and reply_chat.get("type") != "private"))
+        )
+        reply_thread = reply.get("message_thread_id")
+        if reply_thread is not None:
+            if (type(reply_thread) is not int or reply_thread < 0
+                    or normalize_thread_id(reply_thread) != thread_id):
+                reference_valid = False
+
+        normalized = normalize_forward(message) if reference_valid else None
+        result = self.repository.accept_audio_recovery_reply(
+            update_id, chat_id=chat_id, user_id=user_id, thread_id=thread_id,
+            reply_to_message_id=prompt_id, message=normalized,
+            transport_timestamp=_transport_timestamp(message), now=self.clock(),
+        )
+        return bool(result.get("matched")), result
+
     def handle_callback(self, update: Mapping[str, Any]) -> Any:
+        """Preserve the established Save callback entry point."""
+        return self._handle_callback(update, bot_identity=None)
+
+    def handle_audio_recovery_callback(
+        self, update: Mapping[str, Any], *, bot_identity: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Validate and reserve one addressed audio recovery callback."""
+        return self._handle_callback(update, bot_identity=bot_identity, recovery_only=True)
+
+    def _handle_callback(
+        self, update: Mapping[str, Any], *, bot_identity: Mapping[str, Any] | None,
+        recovery_only: bool = False,
+    ) -> Any:
         """Validate a private-chat Save callback and reserve it as a typed action."""
         if not isinstance(update, Mapping):
             return None
@@ -176,6 +237,57 @@ class TelegramIntake:
                 or (self.allowed_user_ids is not None and user_id not in self.allowed_user_ids)):
             return None
         data = callback.get("data")
+        recovery_match = (_AUDIO_RECOVERY_CALLBACK.fullmatch(data)
+                          if isinstance(data, str) and len(data.encode("utf-8")) <= 64 else None)
+        if recovery_match is not None:
+            message_id = _integer(message.get("message_id"))
+            message_date = _integer(message.get("date"))
+            raw_thread = message.get("message_thread_id")
+            if (message_id is None or message_id <= 0 or message_date is None or message_date <= 0
+                    or (raw_thread is not None and type(raw_thread) is not int)
+                    or (type(raw_thread) is int and raw_thread < 0)):
+                return None
+            thread_id = normalize_thread_id(raw_thread)
+            if raw_thread not in (None, 0) and thread_id is None:
+                return None
+            proof_message = {
+                "inline_keyboard": (message.get("reply_markup", {}).get("inline_keyboard")
+                                    if isinstance(message.get("reply_markup"), Mapping) else None),
+                "_from_id": (_integer(message.get("from", {}).get("id"))
+                             if isinstance(message.get("from"), Mapping) else None),
+                "_from_is_bot": (message.get("from", {}).get("is_bot")
+                                 if isinstance(message.get("from"), Mapping) else None),
+                "_message_id": message_id,
+            }
+            bot_id = _integer(bot_identity.get("id")) if isinstance(bot_identity, Mapping) else None
+            return self.repository.accept_audio_recovery_callback(
+                update_id, callback_id=callback_id,
+                control_token=recovery_match.group(1), user_id=user_id,
+                chat_id=chat_id, thread_id=thread_id, message_id=message_id,
+                bot_id=bot_id, markup=proof_message, now=self.clock(),
+            )
+        if recovery_only:
+            return None
+        preview_retry_match = (
+            _PREVIEW_RETRY_CALLBACK.fullmatch(data)
+            if isinstance(data, str) and len(data.encode("utf-8")) <= 64 else None
+        )
+        if preview_retry_match is not None:
+            message_id = _integer(message.get("message_id"))
+            message_date = _integer(message.get("date"))
+            raw_thread = message.get("message_thread_id")
+            if (message_id is None or message_id <= 0 or message_date is None or message_date <= 0
+                    or (raw_thread is not None and type(raw_thread) is not int)
+                    or (type(raw_thread) is int and raw_thread < 0)):
+                return None
+            thread_id = normalize_thread_id(raw_thread)
+            if raw_thread not in (None, 0) and thread_id is None:
+                return None
+            return self.repository.accept_receipt_preview_retry_callback(
+                update_id, chat_id=chat_id, user_id=user_id, thread_id=thread_id,
+                message_id=message_id, control_token=preview_retry_match.group(1),
+                now=self.clock(),
+            )
         match = (_SAVE_CALLBACK.fullmatch(data)
                  if isinstance(data, str) and len(data.encode("utf-8")) <= 64 else None)
         if match is None:

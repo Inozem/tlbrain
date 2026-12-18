@@ -11,7 +11,11 @@ from google.cloud import firestore
 from core.integrations.firestore.operation_queue import validate_context_queue_lease
 from core.integrations.firestore.input_parts import MAX_PART_BYTES
 from services.connectors.telegram.repository import SESSIONS
-from services.connectors.telegram.repository._common import _document_ref
+from services.connectors.telegram.repository._common import (
+    _document_ref, _numbered_retry_preview_binding_projection,
+)
+from services.connectors.telegram.source_order import order_messages
+from services.connectors.telegram.preprocessing import is_audio_source
 
 
 async def _offload(function: Any, /, *args: Any, **kwargs: Any) -> Any:
@@ -151,12 +155,48 @@ class FirestoreTelegramSaveRepository:
         wanted = set(ids or ())
         messages = [row for row in self.repository.list_messages(self.context_id, draft_id)
                     if row.get("message_id") in wanted]
-        messages.sort(key=lambda row: (row.get("intake_sequence", 0), row.get("message_id", 0)))
+        messages = order_messages(messages, frozen_message_ids=ids)
         if [row.get("message_id") for row in messages] != ids:
             return None
+        # Ordinary v1 saves use the exact transcript already committed for preview.
+        # Numbered recovery keeps its separate eligibility/reconciliation path.
+        recovery_binding = draft.get("numbered_retry_preview_requirement")
+        recovery_preview_save_enabled = bool(
+            isinstance(recovery_binding, Mapping)
+            and recovery_binding.get("context_id") == self.context_id
+            and recovery_binding.get("draft_id") == draft_id
+            and recovery_binding.get("manifest_digest") == draft.get("manifest_digest")
+            and recovery_binding.get("ordered_message_ids") == ids
+            and recovery_binding.get("save_intent_id") == immutable_intent_id
+            and recovery_binding.get("state") == "ready"
+            and command.get("numbered_retry_preview_binding")
+                == _numbered_retry_preview_binding_projection(recovery_binding)
+        )
+        preview_save_enabled = recovery_preview_save_enabled or (
+            type(draft.get("audio_preview_version")) is int
+            and draft.get("audio_preview_version") == 1
+            and not is_retry
+        )
+        if preview_save_enabled:
+            for row in messages:
+                if not is_audio_source(row):
+                    continue
+                message_id = row.get("message_id")
+                input_epoch = row.get("input_epoch")
+                transcript = self.repository.read_audio_source_transcript(
+                    self.context_id, draft_id, message_id, input_epoch,
+                )
+                if not isinstance(transcript, str) or not transcript.strip():
+                    # Never turn an invalid/missing committed preview into a download
+                    # or fresh transcription during Save.
+                    raise ValueError("committed audio preview transcript is unavailable")
+                row["transcription_text"] = transcript
+                row["transcription_state"] = "completed"
+                row.pop("transcription", None)
         return {
             **dict(draft), "draft_id": draft_id, "context_id": self.context_id,
             "status": "sealed", "messages": messages, "source_manifest": messages,
+            "_preview_save_enabled": preview_save_enabled,
         }
 
     async def load_sealed_draft(self, draft_id: str) -> dict[str, Any] | None:
@@ -501,6 +541,43 @@ class FirestoreTelegramSaveRepository:
     async def list_manifest_pages(self, draft_id: str, *, cursor: Any, limit: int):
         return await _offload(self.repository.list_manifest_pages,
             draft_id, cursor=cursor, limit=limit, context_id=self.context_id,
+        )
+
+    async def list_certified_source_pages(
+        self, context_id: str, certificate: Any, *, cursor: Any, limit: int,
+    ):
+        if context_id != self.context_id:
+            return [], 0
+        return await _offload(
+            self.repository.list_certified_source_pages,
+            context_id, certificate, cursor=cursor, limit=limit,
+        )
+
+    async def cleanup_certified_source_page(
+        self, context_id: str, certificate: Any, page: Any,
+    ) -> bool:
+        if context_id != self.context_id:
+            return False
+        try:
+            source_ids = [row.get("message_id") for row in page]
+            data = (certificate if isinstance(certificate, Mapping) else
+                    {name: getattr(certificate, name)
+                     for name in certificate.__dataclass_fields__})
+        except (AttributeError, TypeError):
+            return False
+        from services.connectors.telegram.runtime.save_cleanup import TemporarySavePayloadCleanup
+        text_cleaned = await _offload(
+            TemporarySavePayloadCleanup(
+                self.client, context_id=self.context_id,
+                authorize=self.repository.authorize_cleanup,
+            ).cleanup_source_transcripts,
+            data, source_ids,
+        )
+        if text_cleaned is not True:
+            return False
+        return await _offload(
+            self.repository.delete_certified_source_page,
+            context_id, data, page,
         )
 
     async def delete_draft_page(self, draft_id: str, messages: Any) -> None:

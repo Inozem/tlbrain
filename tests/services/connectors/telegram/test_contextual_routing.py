@@ -424,6 +424,90 @@ def test_green_us1_explicit_document_b_move_is_confirmed_through_real_writer(
     assert not [row for row in provider.drive_mutations if row.get("fileId") == "doc-a"]
 
 
+def test_confirmed_nested_move_replies_with_canonical_destination_path(
+    firestore_fake, sdk_fakes, monkeypatch,
+):
+    from core.integrations.firestore.client import FOLDERS_COLLECTION
+
+    client = firestore_fake.client_class()
+    command_text = "Move document doc-a to Clients/Test* Client"
+    case = _start_runtime_case(
+        client, command_text=command_text, exchanges=(), root_id=_ROUTE_ROOT_ID,
+    )
+    _scenario, repository, accepted, operation, lease, _runtime, _text = case
+    provider = _configure_move_boundary(
+        client, monkeypatch, sdk_fakes, root_id=_ROUTE_ROOT_ID, doc_ids=("doc-a",),
+    )
+    folders = client.collection(FOLDERS_COLLECTION)
+    folders.document("clients-folder").set({
+        "folder_id": "clients-folder", "name": "Clients", "parent_id": _ROUTE_ROOT_ID,
+    })
+    folders.document("test-client-folder").set({
+        "folder_id": "test-client-folder", "name": "Test* Client",
+        "parent_id": "clients-folder",
+    })
+    provider.set_file(
+        "clients-folder", name="Clients", mime_type="application/vnd.google-apps.folder",
+        parents=[_ROUTE_ROOT_ID],
+    )
+    provider.set_file(
+        "test-client-folder", name="Test* Client",
+        mime_type="application/vnd.google-apps.folder", parents=["clients-folder"],
+    )
+    proposal = _route(
+        target_ref="doc-a",
+        tool_choice={"name": "move_transcript", "arguments": {
+            "doc_id": "doc-a", "folder_path": ["Clients", "Test* Client"],
+        }},
+    )
+
+    result, _route_control, runtime = _invoke(case, sdk_fakes, proposal)
+
+    _assert_completed(result)
+    assert provider.files["doc-a"]["parents"] == ["test-client-folder"]
+    queue_operation = (client.collection("telegram_sessions").document(accepted.context_id)
+                       .collection("operations").document(operation["operation_id"])
+                       .get().to_dict())
+    notification = repository.get_notification(queue_operation["notification_id"])
+    assert notification["body"] == "Moved the document to “Clients/Test* Client”."
+    assert notification.get("presentation") is None
+    assert runtime.client._test_sent[-1]["text"] == notification["body"]
+
+    from core.integrations.firestore.operation_queue import complete_head
+
+    assert complete_head(
+        client, client.collection("telegram_sessions").document(accepted.context_id),
+        operation_id=operation["operation_id"], owner=lease.owner, fence=lease.fence,
+        now=BASE_TIME,
+    )
+
+    client.collection("notification_outbox").document(
+        queue_operation["notification_id"],
+    ).delete()
+    from services.connectors.telegram.status_checks import TelegramStatusChecks
+
+    class StatusPublisher:
+        async def publish(self, _notification_id):
+            return "delivered"
+
+    checks = TelegramStatusChecks(
+        client, status_reader=lambda _operation_id: {"state": "completed"},
+        notification_publisher=StatusPublisher(), clock=lambda: BASE_TIME,
+        terminal_notification_updater=lambda _record: None, managed_runtime=True,
+    )
+    record = checks.schedule_checks(
+        accepted.context_id, operation["operation_id"], BASE_TIME,
+    )[0]
+    from core.integrations.firestore.outbox import task_payload
+
+    assert asyncio.run(checks.handle_task(task_payload(record))) == "completed"
+    recovered = repository.get_notification(
+        checks._fallback_terminal_notification_id(operation["operation_id"]),
+    )
+    assert recovered["body"] == notification["body"]
+    assert not [row for row in provider.drive_mutations if row.get("fileId") != "doc-a"]
+
+
 def test_us1_1_active_pronoun_uses_selected_document_and_full_ordered_history(
     firestore_fake, sdk_fakes, monkeypatch,
 ):

@@ -751,6 +751,158 @@ def test_terminal_fallback_persists_delivery_and_suppresses_remaining_checks(
     assert len(telegram.sent) == 1
 
 
+def test_managed_uncertain_terminal_fallback_asks_clarification_and_replays(
+    firestore_fake,
+):
+    from services.connectors.telegram.notifications import TelegramNotificationPublisher
+
+    client = firestore_fake.client_class()
+    repo = TelegramRepository(client)
+    accepted = repo.accept_forward(
+        31, chat_id=-10042, thread_id=5,
+        message={"message_id": 41, "text": "synthetic source"}, now=ACCEPTED_AT,
+    )
+    operation_id = "uncertain-move-operation"
+    route = {
+        "kind": "substantive", "status": "uncertain", "action": None,
+        "tool_choice": None, "target_doc_id": None,
+    }
+    client.collection("telegram_sessions").document(accepted.context_id).collection(
+        "operations").document(operation_id).set({
+            "operation_id": operation_id, "context_id": accepted.context_id,
+            "state": "completed", "route_control": route,
+        })
+    clock = _Clock()
+    records = _service(
+        client, reader=lambda _: {"state": "completed"}, clock=clock,
+    ).schedule_checks(accepted.context_id, operation_id, ACCEPTED_AT)
+
+    class FakeTelegram:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id, text, *, message_thread_id=None):
+            self.sent.append(text)
+            return {"message_id": 921}
+
+        async def edit_message_text(self, chat_id, message_id, text):
+            raise AssertionError("terminal clarification fallback should send only once")
+
+    telegram = FakeTelegram()
+    publisher = TelegramNotificationPublisher(repo, telegram, clock=clock)
+    checks = _service(
+        client, reader=lambda _: {"state": "completed"}, clock=clock,
+        publisher=publisher,
+    )
+    checks.managed_runtime = True
+    checks.terminal_notification_updater = lambda _record: None
+
+    assert _run(checks.handle_task(task_payload(records[0]))) == "completed"
+    fallback_id = checks._fallback_terminal_notification_id(operation_id)
+    notice = repo.get_notification(fallback_id)
+    assert notice["body"] == "I could not determine what you want me to do. Please clarify."
+    assert notice["kind"] == "final" and notice["state"] == "delivered"
+    assert telegram.sent == [notice["body"]]
+    assert [_run(checks.handle_task(task_payload(record))) for record in records[1:]] == [
+        "no_op", "no_op",
+    ]
+    assert telegram.sent == [notice["body"]]
+
+
+def test_managed_typed_clarification_precedes_uncertain_terminal_fallback(firestore_fake):
+    client = firestore_fake.client_class()
+    repo = TelegramRepository(client)
+    accepted = repo.accept_forward(
+        31, chat_id=-10042, thread_id=5,
+        message={"message_id": 41, "text": "synthetic source"}, now=ACCEPTED_AT,
+    )
+    operation_id = "typed-clarification-operation"
+    clarification_id, generation = "clarification-one", 1
+    notification_id = "tgclarif-prepared-one"
+    question_ref = (
+        f"telegram_sessions/{accepted.context_id}/clarifications/{clarification_id}"
+        f"/questions/{generation}"
+    )
+    binding = {
+        "context_id": accepted.context_id, "operation_id": operation_id,
+        "clarification_id": clarification_id, "generation": generation,
+    }
+    result = {
+        "clarification_id": clarification_id, "generation": generation,
+        "prompt_notification_id": notification_id, "question_ref": question_ref,
+    }
+    context_ref = client.collection("telegram_sessions").document(accepted.context_id)
+    context_ref.collection("operations").document(operation_id).set({
+        "operation_id": operation_id, "context_id": accepted.context_id,
+        "state": "completed", "result_type": "clarification", "result": result,
+        "clarification_completion_binding": binding,
+        "route_control": {"kind": "substantive", "status": "uncertain"},
+    })
+    context_ref.collection("clarifications").document(clarification_id).collection(
+        "questions").document(str(generation)).set({
+            "context_id": accepted.context_id, "clarification_id": clarification_id,
+            "generation": generation, "prompt_notification_id": notification_id,
+        })
+    client.collection("notification_outbox").document(notification_id).set({
+        "notification_id": notification_id, "context_id": accepted.context_id,
+        "producer_operation_id": operation_id, "kind": "clarification",
+        "clarification_id": clarification_id, "generation": generation,
+        "body": "Which destination folder should I use?", "state": "pending",
+    })
+    client.collection("dialog_operations").document(operation_id).set({
+        "operation_id": operation_id, "state": "completed",
+    })
+    publisher = _Publisher()
+    checks = _service(
+        client, reader=lambda _: {"state": "completed"}, publisher=publisher,
+    )
+    checks.managed_runtime = True
+    checks.terminal_notification_updater = lambda _record: None
+    record = checks.schedule_checks(accepted.context_id, operation_id, ACCEPTED_AT)[0]
+
+    assert _run(checks.handle_task(task_payload(record))) == "completed"
+    assert publisher.calls == [notification_id]
+    assert not repo.get_notification(checks._fallback_terminal_notification_id(operation_id))
+
+
+def test_managed_move_terminal_fallback_does_not_trust_model_route_without_effect(
+    firestore_fake,
+):
+    client = firestore_fake.client_class()
+    repo = TelegramRepository(client)
+    accepted = repo.accept_forward(
+        31, chat_id=-10042, thread_id=5,
+        message={"message_id": 41, "text": "synthetic source"}, now=ACCEPTED_AT,
+    )
+    operation_id = "unconfirmed-move-operation"
+    context_ref = client.collection("telegram_sessions").document(accepted.context_id)
+    context_ref.collection("operations").document(operation_id).set({
+        "operation_id": operation_id, "context_id": accepted.context_id,
+        "state": "completed", "route_control": {
+            "kind": "substantive", "status": "ok", "target_doc_id": "doc-a",
+            "tool_choice": {"name": "move_transcript", "arguments": {
+                "doc_id": "doc-a", "folder_path": ["Clients", "Test Client"],
+            }},
+        },
+    })
+    client.collection("dialog_operations").document(operation_id).set({
+        "operation_id": operation_id, "state": "completed",
+    })
+    publisher = _Publisher()
+    checks = _service(
+        client, reader=lambda _: {"state": "completed"}, publisher=publisher,
+    )
+    checks.managed_runtime = True
+    checks.terminal_notification_updater = lambda _record: None
+    record = checks.schedule_checks(accepted.context_id, operation_id, ACCEPTED_AT)[0]
+
+    assert _run(checks.handle_task(task_payload(record))) == "completed"
+    notice = repo.get_notification(publisher.calls[0])
+    assert notice["kind"] == "error"
+    assert notice["body"] == "An error occurred while processing your request. Please try again."
+    assert "Moved the document" not in notice["body"]
+
+
 def test_applied_annotation_status_reuses_one_numbered_notice_across_recreated_checks(firestore_fake):
     from services.connectors.telegram.notifications import TelegramNotificationPublisher
 

@@ -16,6 +16,8 @@ from services.connectors.telegram.repository._common import (
 from services.connectors.telegram.repository._commands import _TelegramCommandMixin
 from services.connectors.telegram.repository._clarifications import _TelegramClarificationMixin
 from services.connectors.telegram.repository._annotations import _TelegramAnnotationMixin
+from services.connectors.telegram.repository._audio_preview import _TelegramAudioPreviewMixin
+from services.connectors.telegram.repository._audio_recovery import _TelegramAudioRecoveryMixin
 from services.connectors.telegram.repository._conversations import _TelegramConversationMixin
 from services.connectors.telegram.repository._drafts import _TelegramDraftMixin
 from services.connectors.telegram.repository._intake import _TelegramIntakeMixin
@@ -28,6 +30,8 @@ class TelegramRepository(
     _TelegramIntakeMixin,
     _TelegramCommandMixin,
     _TelegramAnnotationMixin,
+    _TelegramAudioPreviewMixin,
+    _TelegramAudioRecoveryMixin,
     _TelegramNotificationMixin,
     _TelegramDraftMixin,
     _TelegramConversationMixin,
@@ -37,8 +41,9 @@ class TelegramRepository(
 ):
     """Own Firestore transactions for durable Telegram intake state."""
 
-    def __init__(self, client: Any | None = None) -> None:
+    def __init__(self, client: Any | None = None, *, audio_preview_enabled: bool = False) -> None:
         self.client = client if client is not None else get_client()
+        self.audio_preview_enabled = bool(audio_preview_enabled)
 
 
 __all__ = [

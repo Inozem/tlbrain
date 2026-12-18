@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
 import logging
+import struct
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -13,42 +15,63 @@ from typing import Any
 from google.genai import types
 
 from core.integrations.gemini.client import make_client
-from core.integrations.gemini.transcription import transcribe_part
+from core.integrations.gemini.transcription import (
+    TRANSCRIPTION_SYSTEM_INSTRUCTION,
+    transcribe_part,
+)
 from core.operations.models import OperationError
 from core.operations.retries import (
     ConfirmedStageFailure,
     ConfirmedStageSuccess,
+    RetryBudgetExceeded,
     UnknownOutcome,
 )
+from services.connectors.telegram.source_order import order_messages
+from services.connectors.telegram.audio_formats import MAX_AUDIO_BYTES, detect_audio_format
+from services.connectors.telegram.client import TelegramAPIError
 
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_AUDIO_MIME_TYPES = frozenset({
-    "audio/aac",
-    "audio/aiff",
-    "audio/alaw",
-    "audio/flac",
-    "audio/l16",
-    "audio/m4a",
-    "audio/mp3",
-    "audio/mp4",
-    "audio/mpeg",
-    "audio/ogg",
-    "audio/opus",
-    "audio/wav",
-    "audio/webm",
-    "audio/mulaw",
-    "audio/x-m4a",
-    "audio/x-wav",
-})
-_DEFAULT_MAX_AUDIO_BYTES = 20 * 1024 * 1024
+_DEFAULT_MAX_AUDIO_BYTES = MAX_AUDIO_BYTES
 _DEFAULT_INLINE_REQUEST_LIMIT_BYTES = 18 * 1024 * 1024
 _MAX_CONCURRENT_TRANSCRIPTIONS = 2
+_WAVE_FORMAT_EXTENSIBLE = 0xFFFE
+_PCM_SUBFORMAT_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 
 
 class TelegramAudioInputError(ValueError):
     """Raised when a Telegram audio item is malformed or unsupported."""
+
+    def __init__(self, message: str, *, error_code: str = "unsupported_audio") -> None:
+        self.error_code = error_code
+        super().__init__(message)
+
+
+def _checkpoint_audio_error_code(error: Exception) -> str:
+    if isinstance(error, TelegramAudioInputError):
+        return error.error_code
+    if isinstance(error, FileNotFoundError):
+        return "download_failed"
+    if isinstance(error, TelegramAPIError):
+        if error.category == "authorization":
+            return "access_denied"
+        if error.category == "size":
+            return "audio_too_large"
+        if error.category in {"rate_limited", "timeout", "transport", "unavailable"}:
+            return "service_unavailable"
+        return "download_failed"
+    status = getattr(error, "code", None)
+    if type(status) is not int:
+        status = getattr(error, "status_code", None)
+    if type(status) is not int:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is int:
+        if status in {401, 403}:
+            return "access_denied"
+        if status in {408, 429} or status >= 500:
+            return "service_unavailable"
+    return "transcription_failed"
 
 
 def _get(value: Any, key: str, default: Any = None) -> Any:
@@ -57,18 +80,86 @@ def _get(value: Any, key: str, default: Any = None) -> Any:
     return getattr(value, key, default)
 
 
-def _wire_model(value: Any) -> Any:
-    if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
-    return value
-
-
-def _request_size(part: types.Part, config: types.GenerateContentConfig) -> int:
+def _request_size(part: types.Part) -> int:
+    """Measure the inline JSON body using the Google SDK's wire representation."""
+    inline = part.inline_data
+    if inline is None:
+        raise ValueError("Gemini inline size requires inline audio data")
     body = {
-        "contents": _wire_model(types.UserContent(parts=[part])),
-        "generationConfig": _wire_model(config),
+        "contents": [{"role": "user", "parts": [{"inlineData": {
+            "data": base64.b64encode(inline.data).decode("ascii"),
+            "mime_type": inline.mime_type,
+        }}]}],
+        "systemInstruction": {
+            "parts": [{"text": TRANSCRIPTION_SYSTEM_INSTRUCTION}],
+            "role": "user",
+        },
+        "generationConfig": {},
     }
-    return len(json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    return len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+
+def _inline_request_size(data_length: int, mime_type: str) -> int:
+    """Measure exact JSON request size without first materializing large Base64."""
+    empty_part = types.Part(inline_data=types.Blob(data=b"", mime_type=mime_type))
+    return _request_size(empty_part) + 4 * ((data_length + 2) // 3)
+
+
+def _alaw_sample(value: int) -> int:
+    value ^= 0x55
+    sample = (value & 0x0F) << 4
+    segment = (value & 0x70) >> 4
+    if segment == 0:
+        sample += 8
+    elif segment == 1:
+        sample += 0x108
+    else:
+        sample = (sample + 0x108) << (segment - 1)
+    return sample if value & 0x80 else -sample
+
+
+def _mulaw_sample(value: int) -> int:
+    value = (~value) & 0xFF
+    sample = ((value & 0x0F) << 3) + 0x84
+    sample <<= (value & 0x70) >> 4
+    return 0x84 - sample if value & 0x80 else sample - 0x84
+
+
+def _raw_audio_wav(data: bytes, *, mime_type: str, sample_rate: int | None,
+                   channels: int | None) -> bytes:
+    """Prepare validated headerless audio as PCM16 WAV without resampling."""
+    if sample_rate is None or channels is None:
+        raise TelegramAudioInputError("Raw audio parameters are missing", error_code="invalid_audio")
+    block_align = channels * 2
+    byte_rate = sample_rate * block_align
+    if (not 1 <= channels <= 0xFFFF or not 1 <= sample_rate <= 0xFFFFFFFF
+            or block_align > 0xFFFF or byte_rate > 0xFFFFFFFF):
+        raise TelegramAudioInputError("Raw audio parameters exceed WAV limits", error_code="invalid_audio")
+    if mime_type == "audio/l16":
+        pcm = bytearray(len(data))
+        pcm[0::2] = data[1::2]
+        pcm[1::2] = data[0::2]
+    else:
+        decoder = _alaw_sample if mime_type == "audio/alaw" else _mulaw_sample
+        pcm = bytearray(len(data) * 2)
+        for index, value in enumerate(data):
+            struct.pack_into("<h", pcm, index * 2, decoder(value))
+
+    extensible = channels > 2
+    if extensible:
+        fmt = struct.pack(
+            "<HHIIHHHHI16s", _WAVE_FORMAT_EXTENSIBLE, channels, sample_rate,
+            byte_rate, block_align, 16, 22, 16, 0, _PCM_SUBFORMAT_GUID,
+        )
+    else:
+        fmt = struct.pack("<HHIIHH", 1, channels, sample_rate, byte_rate, block_align, 16)
+    data_size = len(pcm)
+    riff_size = 4 + 8 + len(fmt) + 8 + data_size
+    if data_size > 0xFFFFFFFF or riff_size > 0xFFFFFFFF:
+        raise TelegramAudioInputError("Prepared audio exceeds WAV limits", error_code="audio_too_large")
+    return (b"RIFF" + struct.pack("<I", riff_size) + b"WAVE"
+            + b"fmt " + struct.pack("<I", len(fmt)) + fmt
+            + b"data" + struct.pack("<I", data_size) + bytes(pcm))
 
 
 def _with_transcription(message: Any, transcription: str) -> Any:
@@ -104,6 +195,18 @@ def _accepts_keyword(function: Any, keyword: str) -> bool:
     )
 
 
+def _is_confirmed_missing_resource(error: Exception) -> bool:
+    """Recognize only explicit provider/Telegram absence responses."""
+    if isinstance(error, TelegramAPIError):
+        return error.category == "not_found"
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if status is None:
+        status = getattr(error, "status_code", getattr(error, "code", None))
+    if hasattr(status, "value"):
+        status = status.value
+    return type(status) is int and status == 404
+
+
 class TelegramAudioTranscriber:
     """Transcribe audio messages, checkpoint each source, then analyze once."""
 
@@ -115,6 +218,10 @@ class TelegramAudioTranscriber:
         gemini_client_factory: Callable[..., Any] = make_client,
         context_id: str | None = None,
         assert_current: Callable[[], Any] | None = None,
+        cached_download: Any = None,
+        on_download: Callable[[Any], Any] | None = None,
+        defer_cleanup: bool = False,
+        on_cleanup_resource: Callable[[str, Any], Any] | None = None,
         max_audio_bytes: int = _DEFAULT_MAX_AUDIO_BYTES,
         inline_request_limit_bytes: int = _DEFAULT_INLINE_REQUEST_LIMIT_BYTES,
     ) -> None:
@@ -125,6 +232,10 @@ class TelegramAudioTranscriber:
         self.gemini_client_factory = gemini_client_factory
         self.context_id = context_id
         self.assert_current = assert_current
+        self.cached_download = cached_download
+        self.on_download = on_download
+        self.defer_cleanup = defer_cleanup
+        self.on_cleanup_resource = on_cleanup_resource
         self.max_audio_bytes = max_audio_bytes
         self.inline_request_limit_bytes = inline_request_limit_bytes
 
@@ -137,8 +248,9 @@ class TelegramAudioTranscriber:
         retry_governor: Any = None,
         operation_id: str | None = None,
         operation_lease: Any = None,
+        frozen_message_ids: Sequence[int] | None = None,
     ) -> Any:
-        ordered = sorted(messages, key=lambda item: _get(item, "intake_sequence", 0))
+        ordered = order_messages(messages, frozen_message_ids=frozen_message_ids)
         semaphore = asyncio.Semaphore(_MAX_CONCURRENT_TRANSCRIPTIONS)
 
         async def run_one(message: Any) -> tuple[int, Any]:
@@ -237,15 +349,29 @@ class TelegramAudioTranscriber:
         message_id: int,
     ) -> str:
         """Transcribe one audio message and persist its transcript checkpoint."""
-        transcript = await self._transcribe_message(message)
-        if self.context_id is None:
-            await _await_if_needed(self.repository.checkpoint_transcription(
-                draft_id, message_id, transcript,
-            ))
+        checkpointed = False
+
+        async def checkpoint(text: str) -> None:
+            nonlocal checkpointed
+            if self.context_id is None:
+                await _await_if_needed(self.repository.checkpoint_transcription(
+                    draft_id, message_id, text,
+                ))
+            else:
+                await _await_if_needed(self.repository.checkpoint_transcription(
+                    self.context_id, draft_id, message_id, text,
+                ))
+            checkpointed = True
+
+        transcribe = self._transcribe_message
+        if _accepts_keyword(transcribe, "on_transcript"):
+            transcript = await transcribe(message, on_transcript=checkpoint)
         else:
-            await _await_if_needed(self.repository.checkpoint_transcription(
-                self.context_id, draft_id, message_id, transcript,
-            ))
+            # Preserve small injected transcriber fakes used by legacy callers.
+            transcript = await transcribe(message)
+            await checkpoint(transcript)
+        if not checkpointed:
+            raise RuntimeError("transcription checkpoint was not confirmed")
         return transcript
 
     async def _transcribe_governed_stage(
@@ -271,6 +397,8 @@ class TelegramAudioTranscriber:
                 fence=operation_lease.fence,
                 retryable=lambda error: (
                     not isinstance(error, (ValueError, TypeError, KeyError))
+                    and not (isinstance(error, TelegramAPIError)
+                             and error.category in {"authorization", "not_found"})
                     and _provider_error_retryable(error)
                 ),
                 reconcile=lambda: ConfirmedStageFailure(OperationError(
@@ -326,13 +454,10 @@ class TelegramAudioTranscriber:
             self.repository, "checkpoint_transcription_failure", None,
         )
         if (self.context_id is None or not callable(failure_checkpoint)
+                or isinstance(error, RetryBudgetExceeded)
                 or getattr(error, "telegram_stage_retryable", False)):
             return
-        error_code = (
-            "unsupported_audio" if isinstance(error, TelegramAudioInputError)
-            else "download_failed" if isinstance(error, FileNotFoundError)
-            else "transcription_failed"
-        )
+        error_code = _checkpoint_audio_error_code(error)
         try:
             await _await_if_needed(failure_checkpoint(
                 self.context_id, draft_id, message_id, error_code,
@@ -340,7 +465,9 @@ class TelegramAudioTranscriber:
         except Exception:
             logger.warning("Telegram transcription failure checkpoint failed")
 
-    async def _transcribe_message(self, message: Any) -> str:
+    async def _transcribe_message(
+        self, message: Any, *, on_transcript: Callable[[str], Any] | None = None,
+    ) -> str:
         file_id = _get(message, "audio_file_id")
         if not isinstance(file_id, str) or not file_id:
             raise TelegramAudioInputError("Audio message has no Telegram file ID")
@@ -349,44 +476,95 @@ class TelegramAudioTranscriber:
         client = None
         remote_name = None
         temporary_file = None
+        checkpointed = False
         try:
-            download = await self._download_audio(file_id)
+            download = self.cached_download
+            if download is None:
+                download = await self._download_audio(file_id)
+                if self.on_download is not None:
+                    await _await_if_needed(self.on_download(download))
             await self._assert_current()
             data = _get(download, "data")
-            mime_type = _get(download, "mime_type")
-            declared_size = _get(download, "size")
+            mime_type = _get(download, "response_mime_type") or _get(download, "mime_type")
             if not isinstance(data, (bytes, bytearray, memoryview)):
-                raise TelegramAudioInputError("Telegram audio payload is malformed")
+                raise TelegramAudioInputError(
+                    "Telegram audio payload is malformed", error_code="invalid_audio",
+                )
             data = bytes(data)
-            if declared_size is not None and (
-                isinstance(declared_size, bool)
-                or not isinstance(declared_size, int)
-                or declared_size < 0
-            ):
-                raise TelegramAudioInputError("Telegram audio size is malformed")
-            if declared_size is not None and declared_size > self.max_audio_bytes:
-                raise TelegramAudioInputError("Telegram audio exceeds the supported size")
-            if len(data) > self.max_audio_bytes:
-                raise TelegramAudioInputError("Telegram audio exceeds the supported size")
+            size_limit = min(self.max_audio_bytes, MAX_AUDIO_BYTES)
+            declared_sizes = (
+                _get(download, "size"), _get(download, "content_length"),
+                _get(download, "file_size"), _get(message, "audio_file_size"),
+            )
+            for size_value in declared_sizes:
+                if size_value is not None and (
+                    isinstance(size_value, bool) or not isinstance(size_value, int)
+                    or size_value < 0
+                ):
+                    raise TelegramAudioInputError(
+                        "Telegram audio size is malformed", error_code="invalid_audio",
+                    )
+                if size_value is not None and size_value > size_limit:
+                    raise TelegramAudioInputError(
+                        "Telegram audio exceeds the supported size", error_code="audio_too_large",
+                    )
+            if len(data) > size_limit:
+                raise TelegramAudioInputError(
+                    "Telegram audio exceeds the supported size", error_code="audio_too_large",
+                )
             if not data:
-                raise TelegramAudioInputError("Telegram audio is empty")
-            if not isinstance(mime_type, str) or mime_type.lower() not in _SUPPORTED_AUDIO_MIME_TYPES:
-                raise TelegramAudioInputError("Telegram audio MIME type is unsupported")
+                raise TelegramAudioInputError("Telegram audio is empty", error_code="invalid_audio")
+
+            source_mime = _get(message, "audio_mime_type")
+            extension = _get(message, "audio_file_extension") or _get(download, "extension")
+            validated = detect_audio_format(
+                data,
+                source_mime=source_mime,
+                http_mime=mime_type,
+                extension=extension,
+            )
+            if validated.error_code is not None or validated.mime_type is None:
+                error_code = (
+                    "audio_too_large" if validated.error_code == "too_large"
+                    else "unsupported_audio" if validated.error_code == "unsupported_format"
+                    else "conflicting_metadata" if validated.error_code == "conflicting_metadata"
+                    else "invalid_audio"
+                )
+                message_text = (
+                    "Telegram audio metadata conflicts (conflicting_metadata)"
+                    if error_code == "conflicting_metadata"
+                    else "Telegram audio format could not be validated"
+                )
+                raise TelegramAudioInputError(
+                    message_text, error_code=error_code,
+                )
+            provider_data = data
+            provider_mime = validated.mime_type
+            if validated.mime_type in {"audio/l16", "audio/alaw", "audio/mulaw"}:
+                from services.connectors.telegram.runtime.runtime import _offload
+                provider_data = await _offload(
+                    _raw_audio_wav, data, mime_type=validated.mime_type,
+                    sample_rate=validated.sample_rate, channels=validated.channels,
+                )
+                provider_mime = "audio/wav"
 
             await self._assert_current()
             client = self.gemini_client_factory(single_attempt=True)
-            config = _transcription_config()
-            inline_part = types.Part(inline_data=types.Blob(data=data, mime_type=mime_type.lower()))
-            if _request_size(inline_part, config) <= self.inline_request_limit_bytes:
-                part = inline_part
-            else:
+            part = None
+            if _inline_request_size(len(provider_data), provider_mime) <= self.inline_request_limit_bytes:
+                inline_part = types.Part(
+                    inline_data=types.Blob(data=provider_data, mime_type=provider_mime),
+                )
+                if _request_size(inline_part) <= self.inline_request_limit_bytes:
+                    part = inline_part
+            if part is None:
                 temporary_file = tempfile.TemporaryFile(mode="w+b")
-                temporary_file.write(data)
+                temporary_file.write(provider_data)
                 temporary_file.seek(0)
                 await self._assert_current()
                 uploaded = await client.aio.files.upload(
                     file=temporary_file,
-                    config=types.UploadFileConfig(mime_type=mime_type.lower()),
+                    config=types.UploadFileConfig(mime_type=provider_mime),
                 )
                 remote_name = _get(uploaded, "name")
                 uri = _get(uploaded, "uri")
@@ -394,40 +572,72 @@ class TelegramAudioTranscriber:
                     remote_name = None
                 if remote_name is None or not isinstance(uri, str) or not uri:
                     raise RuntimeError("Gemini Files upload returned an invalid resource")
-                part = types.Part(file_data=types.FileData(file_uri=uri, mime_type=mime_type.lower()))
+                part = types.Part(file_data=types.FileData(file_uri=uri, mime_type=provider_mime))
 
             await self._assert_current()
-            return await transcribe_part(client, part)
+            transcript = await transcribe_part(client, part)
+            if on_transcript is not None:
+                await _await_if_needed(on_transcript(transcript))
+                checkpointed = True
+            return transcript
         finally:
-            if temporary_file is not None:
-                temporary_file.close()
-            if client is not None and remote_name:
-                try:
-                    await client.aio.files.delete(name=remote_name)
-                except Exception:
-                    logger.warning("Gemini temporary audio cleanup failed")
-            if download is not None:
-                try:
-                    await self.telegram_client.cleanup_download(download)
-                except Exception:
-                    logger.warning("Telegram temporary audio cleanup failed")
+            if self.defer_cleanup:
+                if temporary_file is not None:
+                    await self._record_cleanup_resource("local", temporary_file)
+                if client is not None and remote_name:
+                    await self._record_cleanup_resource("gemini", (client, remote_name))
+                if download is not None:
+                    await self._record_cleanup_resource("telegram", download)
+            else:
+                if checkpointed and temporary_file is not None:
+                    await self._cleanup_copy("local", temporary_file.close)
+            if not self.defer_cleanup and checkpointed and client is not None and remote_name:
+                await self._cleanup_copy(
+                    "Gemini", lambda: client.aio.files.delete(name=remote_name),
+                )
+            if not self.defer_cleanup and checkpointed and download is not None:
+                await self._cleanup_copy(
+                    "Telegram", lambda: self.telegram_client.cleanup_download(download),
+                )
+
+    @staticmethod
+    async def _cleanup_copy(label: str, delete: Callable[[], Any]) -> bool:
+        """Make one deletion attempt and at most two in-request retries."""
+        for attempt in range(3):
+            try:
+                await _await_if_needed(delete())
+                return True
+            except FileNotFoundError:
+                return True
+            except Exception as error:
+                if _is_confirmed_missing_resource(error):
+                    return True
+                if attempt == 2:
+                    logger.warning("%s temporary audio cleanup exhausted its attempts", label)
+                    return False
+        return False
+
+    async def _record_cleanup_resource(self, kind: str, resource: Any) -> None:
+        if self.on_cleanup_resource is not None:
+            await _await_if_needed(self.on_cleanup_resource(kind, resource))
 
     async def _download_audio(self, file_id: str) -> Any:
         """Fence and download through compatible Telegram client signatures."""
         await self._assert_current()
         download_audio = self.telegram_client.download_audio
-        if self.assert_current is not None and _accepts_keyword(download_audio, "assert_current"):
-            return await download_audio(file_id, assert_current=self._assert_current)
-        return await download_audio(file_id)
+        try:
+            if self.assert_current is not None and _accepts_keyword(download_audio, "assert_current"):
+                return await download_audio(file_id, assert_current=self._assert_current)
+            return await download_audio(file_id)
+        except TelegramAPIError as error:
+            if error.category == "size":
+                raise TelegramAudioInputError(
+                    "Telegram audio exceeds the supported size", error_code="audio_too_large",
+                ) from None
+            raise
 
     async def _assert_current(self) -> None:
         if self.assert_current is None:
             return
         from services.connectors.telegram.runtime.runtime import _offload
         await _offload(self.assert_current)
-
-
-def _transcription_config() -> types.GenerateContentConfig:
-    from core.integrations.gemini.transcription import transcription_config
-
-    return transcription_config()

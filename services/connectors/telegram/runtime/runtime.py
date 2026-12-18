@@ -37,11 +37,29 @@ from services.connectors.telegram.runtime.search_agent import (
     _SEARCH_READ_TOOLS, SearchAgentMixin, _SearchOnlyExecutor,
     _search_read_retryable,
 )
+from services.connectors.telegram.errors import (
+    TELEGRAM_PROCESSING_ERROR_REPLY, TELEGRAM_UNCERTAIN_ROUTE_REPLY,
+)
 
 _SYNC_POOL = ThreadPoolExecutor(thread_name_prefix="telegram-command-runtime")
-_PROCESSING_ERROR_REPLY = "An error occurred while processing your request. Please try again."
-_UNCERTAIN_ROUTE_REPLY = "I could not determine what you want me to do. Please clarify."
+_PROCESSING_ERROR_REPLY = TELEGRAM_PROCESSING_ERROR_REPLY
+_UNCERTAIN_ROUTE_REPLY = TELEGRAM_UNCERTAIN_ROUTE_REPLY
 _LOGGER = logging.getLogger(__name__)
+
+
+def build_default_audio_preview_runtime(
+    *, repository: Any, telegram_client: Any, outbox_publisher: Any = None,
+    clock: Any = None,
+) -> Any:
+    """Compose the source-scoped audio worker used by protected dispatch tasks."""
+    from core.integrations.gemini.client import make_client
+    from services.connectors.telegram.audio_preview import TelegramAudioPreviewRuntime
+
+    return TelegramAudioPreviewRuntime(
+        repository=repository, telegram_client=telegram_client,
+        gemini_client_factory=make_client, clock=clock,
+        outbox_publisher=outbox_publisher,
+    )
 
 
 class _AcceptedDraftContextInvalid(ValueError):
@@ -1583,6 +1601,226 @@ class _CommandExecution(SearchAgentMixin):
                     self.replay_save_result = state
                 return True
             if retry_work or save_work:
+                if retry_work:
+                    from core.integrations.firestore.save_intents import get_save_intent
+
+                    intent_id = queue_row.get("save_intent_id")
+                    intent = (
+                        get_save_intent(runtime.repository.client, intent_id)
+                        if isinstance(intent_id, str) else None
+                    )
+                    if intent is not None and intent.state.value in {
+                        "dispatched", "unknown", "confirmed",
+                    }:
+                        reconcile = getattr(
+                            runtime.save_handler, "reconcile_numbered_retry", None,
+                        )
+                        self._compose_ports()
+                        self._compose_replies()
+                        try:
+                            if not callable(reconcile):
+                                raise RuntimeError("shared save reconciliation is unavailable")
+                            await _offload(
+                                reconcile, self.context_id, self.operation, self.lease,
+                                intent_id=intent_id, retry_governor=self.retry_governor,
+                            )
+                        except TelegramSavePending:
+                            # A confirmed marker with pending indexing remains
+                            # the same shared save. Retry progress without
+                            # relabeling the create outcome or touching audio.
+                            self.replay_save_result = QueueOperationState.RUNNING
+                            return True
+                        except Exception as error:
+                            confirmed_intent = None
+                            if isinstance(intent_id, str):
+                                try:
+                                    confirmed_intent = await _offload(
+                                        get_save_intent, runtime.repository.client, intent_id,
+                                    )
+                                except Exception:
+                                    confirmed_intent = None
+                            if (confirmed_intent is not None
+                                    and confirmed_intent.state.value == "confirmed"):
+                                # The original create is positively matched.
+                                # Retry transient shared stages, but finish a
+                                # durably exhausted core stage through the
+                                # existing safe failure formatter.
+                                terminal = getattr(error, "telegram_stage_retryable", None) is False
+                                if not terminal:
+                                    try:
+                                        from core.integrations.firestore.operations import get_operation
+                                        shared = await _offload(
+                                            get_operation, runtime.repository.client,
+                                            self.operation_id,
+                                        )
+                                        terminal = (shared is not None
+                                                   and shared.state.value == "failed")
+                                    except Exception:
+                                        terminal = False
+                                self.replay_save_result = QueueOperationState.RUNNING
+                                if terminal:
+                                    terminal_draft_id = queue_row.get("draft_id")
+                                    if isinstance(terminal_draft_id, str):
+                                        await _offload(
+                                            runtime.repository.mark_sealed_save_failed,
+                                            self.context_id, terminal_draft_id,
+                                            operation_id=self.operation_id,
+                                            owner=self.owner, fence=self.fence,
+                                            error_code="numbered_retry_stage_failed",
+                                            now=runtime.clock(),
+                                        )
+                                    self.replay_save_result = await self._settle_save_failure()
+                                return True
+                            # A missing or failed marker lookup is not proof of
+                            # absence. Keep the old intent unresolved and release
+                            # this queue item without touching audio or creating.
+                            draft_id = queue_row.get("draft_id")
+                            if isinstance(draft_id, str):
+                                await _offload(
+                                    runtime.repository.mark_sealed_save_failed,
+                                    self.context_id, draft_id,
+                                    operation_id=self.operation_id, owner=self.owner,
+                                    fence=self.fence, error_code="save_outcome_unresolved",
+                                    now=runtime.clock(),
+                                )
+                            self.replay_save_result = await self.finish_reply(
+                                "I could not confirm whether the previous save created a document. "
+                                "No new document was requested. Please try again later.",
+                                kind="error", failure_final=True,
+                            )
+                            return True
+                        confirmed_intent = await _offload(
+                            get_save_intent, runtime.repository.client, intent_id,
+                        )
+                        if (confirmed_intent is not None
+                                and confirmed_intent.state.value == "confirmed"):
+                            complete_shared = getattr(
+                                runtime.save_handler,
+                                "complete_numbered_retry_from_shared_proof", None,
+                            )
+                            if callable(complete_shared):
+                                completion_state = await complete_shared(
+                                    self.context_id, self.operation, self.lease,
+                                    intent_id=intent_id,
+                                )
+                                self.replay_save_result = (
+                                    await self._complete_save_reply()
+                                    if completion_state is QueueOperationState.COMPLETED
+                                    else completion_state
+                                )
+                            else:
+                                # Never fall back to ordinary save processing
+                                # after a positive marker on a numbered retry.
+                                self.replay_save_result = QueueOperationState.RUNNING
+                            return True
+                    # A legacy retry with a confirmed pre-dispatch failure must
+                    # recover its missing audio before the ordinary Save path.
+                    # Ask through the existing addressed resend flow, then let
+                    # the queue item finish without attempting old audio IO.
+                    draft_id = queue_row.get("draft_id")
+                    if isinstance(draft_id, str):
+                        draft = await _offload(
+                            runtime.repository.get_draft, self.context_id, draft_id,
+                        )
+                        requirement = (draft.get("numbered_retry_preview_requirement")
+                                       if isinstance(draft, Mapping) else None)
+                        if (isinstance(requirement, Mapping)
+                                and requirement.get("retry_operation_id") == self.operation_id
+                                and requirement.get("state") == "awaiting_preview"):
+                            self._compose_ports()
+                            self._compose_replies()
+                            messages = await _offload(
+                                runtime.repository.list_messages, self.context_id, draft_id,
+                            )
+                            audio_sources = [row for row in messages
+                                if row.get("message_id") in requirement.get("ordered_message_ids", ())
+                                and ((isinstance(row.get("audio_mime_type") or row.get("mime_type"), str)
+                                      and (row.get("audio_mime_type") or row.get("mime_type")).lower().startswith("audio/"))
+                                     or any(isinstance(row.get(key), str) and row.get(key)
+                                            for key in ("audio_file_id", "file_id", "file_unique_id",
+                                                        "audio_file_unique_id")))]
+                            completed_sources = [row for row in audio_sources
+                                if row.get("transcription_state") == "completed"]
+                            missing_sources = [row for row in audio_sources
+                                if row not in completed_sources]
+                            owner_user_id = requirement.get("owner_user_id")
+                            request_ids = []
+                            if (type(owner_user_id) is int and owner_user_id > 0
+                                    and all(source.get("transcription_state")
+                                            in {None, "pending", "failed"}
+                                            for source in missing_sources)):
+                                for source in missing_sources:
+                                    source_id = source.get("message_id")
+                                    if type(source_id) is not int:
+                                        continue
+                                    request_id = await _offload(
+                                        runtime.repository.ensure_numbered_retry_resend_request,
+                                        self.context_id, draft_id, source_id,
+                                        owner_user_id=owner_user_id, now=runtime.clock(),
+                                    )
+                                    if isinstance(request_id, str):
+                                        request_ids.append(request_id)
+                            preview_work_ids = []
+                            for source in completed_sources:
+                                source_id = source.get("message_id")
+                                if type(source_id) is not int:
+                                    continue
+                                work_id = await _offload(
+                                    runtime.repository.ensure_numbered_retry_preview_work,
+                                    self.context_id, draft_id, source_id, now=runtime.clock(),
+                                )
+                                if isinstance(work_id, str):
+                                    preview_work_ids.append(work_id)
+                            if (len(preview_work_ids) == len(completed_sources)
+                                    and len(request_ids) == len(missing_sources)
+                                    and (completed_sources or missing_sources)):
+                                from core.integrations.firestore.outbox import get_outbox_record
+                                self._compose_ports()
+                                self._compose_replies()
+                                from services.connectors.telegram.app.main import (
+                                    _DurableOutboxPublisher,
+                                )
+                                audio_outbox_publisher = _DurableOutboxPublisher(
+                                    runtime.repository.client,
+                                )
+                                for outbox_id in preview_work_ids:
+                                    await _offload(audio_outbox_publisher.publish, outbox_id)
+                                for request_id in request_ids:
+                                    outbox_ids = await _offload(
+                                        runtime.repository.audio_recovery_request_outbox_ids,
+                                        request_id,
+                                    )
+                                    for outbox_id in outbox_ids:
+                                        record = await _offload(
+                                            get_outbox_record, runtime.repository.client, outbox_id,
+                                        )
+                                        if record is not None and isinstance(record.notification_id, str):
+                                            await self.publisher.publish(record.notification_id)
+                                if missing_sources:
+                                    self.replay_save_result = await self.finish_reply(
+                                        "The original audio is unavailable. Reply to each recovery "
+                                        "request with its audio so I can continue.",
+                                        kind="error",
+                                    )
+                                else:
+                                    self.replay_save_result = await self.finish_reply(
+                                        "The saved audio transcripts are being shown. Save the dialog "
+                                        "after all previews arrive.",
+                                    )
+                                return True
+                            await _offload(
+                                runtime.repository.mark_sealed_save_failed,
+                                self.context_id, draft_id,
+                                operation_id=self.operation_id, owner=self.owner,
+                                fence=self.fence, error_code="numbered_recovery_unavailable",
+                                now=runtime.clock(),
+                            )
+                            self.replay_save_result = await self.finish_reply(
+                                "I could not prepare the original audio for preview. "
+                                "Please try the numbered retry again later.",
+                                kind="error", failure_final=True,
+                            )
+                            return True
                 self._compose_ports()
                 self._compose_replies()
                 if save_work and not await self._publish_saving_card():
@@ -2739,12 +2977,38 @@ class _CommandExecution(SearchAgentMixin):
         answer = self._answer_from_checkpoint_turn(turn)
         if not isinstance(answer, str) or not answer.strip():
             return None
-        # The existing reply outbox is idempotent. It either returns the
-        # already delivered reply or resumes its saved chunks without rerunning
-        # source history, target preflight, model calls, or the mutation.
-        if not hasattr(self, "replies"):
-            self._compose_replies()
-        return await self.finish_reply(answer, presentation="rich_markdown")
+        existing_notice = await _offload(self._linked_existing_terminal_notice)
+        if existing_notice is not None:
+            disposition = await self.publisher.publish(existing_notice["notification_id"])
+            if disposition == "delivered":
+                return (QueueOperationState.FAILED if existing_notice.get("kind") == "error"
+                        else QueueOperationState.COMPLETED)
+            if disposition in {"failed", "delivery_unknown", "superseded", "not_found", "stale"}:
+                return QueueOperationState.FAILED
+            return QueueOperationState.RUNNING
+        # The existing reply outbox resumes without rerunning routing or mutation.
+        self._compose_replies()
+        answer = await self._canonical_move_reply(answer)
+        if isinstance(answer, QueueOperationState):
+            return answer
+        presentation = ("plain" if getattr(self, "_canonical_move_reply_plain", False)
+                        else "rich_markdown")
+        return await self.finish_reply(answer, presentation=presentation)
+
+    def _linked_existing_terminal_notice(self) -> Mapping[str, Any] | None:
+        """Return only this operation's immutable last terminal chunk."""
+        operation = self._queue_operation_row()
+        notification_id = operation.get("notification_id") if isinstance(operation, Mapping) else None
+        if not isinstance(notification_id, str):
+            return None
+        notification = self.runtime.repository.get_notification(notification_id)
+        if (not isinstance(notification, Mapping)
+                or notification.get("notification_id") != notification_id
+                or notification.get("context_id") != self.context_id
+                or notification.get("operation_id") != self.operation_id
+                or notification.get("kind") not in {"final", "error"}):
+            return None
+        return notification
 
     @staticmethod
     def _answer_from_checkpoint_turn(turn: Mapping[str, Any]) -> Any:
@@ -3697,6 +3961,11 @@ class _CommandExecution(SearchAgentMixin):
             now=self.runtime.clock(), route_result={"kind": "save"},
         )
         if not confirmed:
+            if await self._save_was_early_for_audio_preview():
+                return await self.finish_reply(
+                    "Please wait for the audio preview to finish, then ask me to save again.",
+                    kind="error",
+                )
             return await self.finish_reply(
                 "I could not confirm the save request. Please try again.", kind="error",
             )
@@ -3711,6 +3980,27 @@ class _CommandExecution(SearchAgentMixin):
         if state != QueueOperationState.COMPLETED:
             return state
         return await self._complete_save_reply()
+
+    async def _save_was_early_for_audio_preview(self) -> bool:
+        """Read the immutable intake observation for a rejected preview Save."""
+        input_ref = _value(self.operation, "input_ref")
+        prefix = f"telegram_sessions/{self.context_id}/commands/"
+        if not isinstance(input_ref, str) or not input_ref.startswith(prefix):
+            return False
+        command_id = input_ref[len(prefix):]
+        if not command_id or "/" in command_id:
+            return False
+        snapshot = await _offload(
+            self.runtime.repository.client.collection("telegram_sessions")
+            .document(self.context_id).collection("commands").document(command_id).get
+        )
+        command = snapshot.to_dict() or {} if snapshot.exists else {}
+        return bool(
+            command.get("context_id") == self.context_id
+            and command.get("operation_id") == self.operation_id
+            and command.get("kind") in {"freeform", "save"}
+            and command.get("observed_preview_ready") is False
+        )
 
     async def _complete_save_reply(self) -> QueueOperationState:
         """Publish the verified save reply and pin its predecessor binding under this lease."""
@@ -5370,10 +5660,15 @@ class _CommandExecution(SearchAgentMixin):
             )
             if isinstance(answer, QueueOperationState):
                 return answer
+            answer = await self._canonical_move_reply(answer)
+            if isinstance(answer, QueueOperationState):
+                return answer
             if not await self._persist_visible_document_answer(conversation_id, answer):
                 return QueueOperationState.RUNNING
             delivery = await self.finish_reply(
-                answer, presentation=("plain" if self._has_verified_metadata else "rich_markdown"),
+                answer, presentation=("plain" if self._has_verified_metadata
+                                      or getattr(self, "_canonical_move_reply_plain", False)
+                                      else "rich_markdown"),
             )
             if delivery != QueueOperationState.COMPLETED:
                 return delivery
@@ -5384,11 +5679,16 @@ class _CommandExecution(SearchAgentMixin):
                 answer = await self._include_verified_direct_metadata(answer, conversation_id)
                 if isinstance(answer, QueueOperationState):
                     return answer
+                answer = await self._canonical_move_reply(answer)
+                if isinstance(answer, QueueOperationState):
+                    return answer
                 if not await self._persist_visible_document_answer(conversation_id, answer):
                     return QueueOperationState.RUNNING
                 return await self.finish_reply(
                     answer,
-                    presentation=("plain" if self._has_verified_metadata else "rich_markdown"),
+                    presentation=("plain" if self._has_verified_metadata
+                                  or getattr(self, "_canonical_move_reply_plain", False)
+                                  else "rich_markdown"),
                 )
             if result == QueueOperationState.COMPLETED:
                 route = await _offload(self.runtime.repository.get_route_control,
@@ -5423,6 +5723,27 @@ class _CommandExecution(SearchAgentMixin):
                 return QueueOperationState.RUNNING
             return await self._finish_processing_error()
         return result
+
+    async def _canonical_move_reply(self, answer: str) -> str | QueueOperationState:
+        """Replace model prose only when this operation has a confirmed move result."""
+        application_route = getattr(self, "application_route", None)
+        if not isinstance(application_route, Mapping) or application_route.get("name") != "move_transcript":
+            return answer
+        from services.connectors.telegram.runtime.tools import verified_move_destination_path
+
+        try:
+            destination = await _offload(
+                verified_move_destination_path, self.runtime.repository.client,
+                self.context_id, self.operation_id, application_route, self.pinned,
+            )
+        except Exception:
+            return QueueOperationState.RUNNING
+        if not isinstance(destination, str):
+            return await self.finish_reply(
+                _PROCESSING_ERROR_REPLY, kind="error", failure_final=True,
+            )
+        self._canonical_move_reply_plain = True
+        return f'Moved the document to “{destination or "root"}”.'
 
     async def _persist_visible_document_answer(
         self, conversation_id: str | None, answer: str,
