@@ -1,4 +1,4 @@
-# 🧠 TLBrain `v2.1.2`
+# 🧠 TLBrain `v2.1.4`
 
 Personal semantic memory for Claude and ChatGPT — built on top of your client calls.
  
@@ -191,10 +191,10 @@ GEMINI_API_KEY=your-gemini-api-key
 
 ### 9. Optional `.env` settings
 
-Merges or pushes to `main` publish `latest` after all checks pass. Semantic-version Docker tags such as `2.1.2` are published from pushed Git tags such as `v2.1.2`; wait for the tagged image build to finish before deploying with `VERSION=2.1.2`.
+Merges or pushes to `main` publish `latest` after all checks pass. Semantic-version Docker tags such as `2.1.4` are published from pushed Git tags such as `v2.1.4`. Wait for the tagged image build to finish before deploying with `VERSION=2.1.4`.
 
 ```env
-VERSION=2.1.2  # or latest for the most recent build
+VERSION=2.1.4  # or latest for the most recent build
  
 # Google Cloud
 REGION=europe-west1
@@ -450,7 +450,7 @@ During indexing, each document is processed through anchor-based windowing:
 - **Window** = `[i-2, i-1, i, i+1, i+2]` around the anchor
 - Overlap between adjacent windows happens automatically
 
-Summaries, facts and automatic folder advisory use `gemini-3.5-flash-lite`. The shared client explicitly selects stable Gemini Developer API `v1`; structured responses use its native JSON schema format. Telegram agent calls use the same model, while audio transcription uses `gemini-3.5-transcribe`.
+Summaries, facts and automatic folder advisory use `gemini-3.5-flash-lite`. The shared client explicitly selects stable Gemini Developer API `v1`; structured responses use its native JSON schema format. Telegram uses the same model for agent calls and audio transcription.
 
 Existing index entries are retained when the model changes. New generation uses the selected model; no migration or automatic full reindex is required.
 
@@ -610,15 +610,17 @@ foreach ($serviceId in $serviceIds) {
 Optional Docker image builds (Docker is required for these local image builds and image checks):
 
 ```bash
-docker build -f infra/docker/Dockerfile.mcp -t tlbrain-mcp:2.1.2-check .
-docker build -f infra/docker/Dockerfile.vector_sync -t tlbrain-vector-sync:2.1.2-check .
-docker build -f infra/docker/Dockerfile.tldv_import -t tlbrain-tldv-import:2.1.2-check .
-docker build -f infra/docker/Dockerfile.telegram -t tlbrain-telegram:2.1.2-check .
+docker build -f infra/docker/Dockerfile.mcp -t tlbrain-mcp:2.1.4-check .
+docker build -f infra/docker/Dockerfile.vector_sync -t tlbrain-vector-sync:2.1.4-check .
+docker build -f infra/docker/Dockerfile.tldv_import -t tlbrain-tldv-import:2.1.4-check .
+docker build -f infra/docker/Dockerfile.telegram -t tlbrain-telegram:2.1.4-check .
 ```
 
 CI validates source artifacts for all seven targets. It builds and validates final images for the four ASGI targets: MCP, Vector Sync, TL;DV Import, and Telegram. Telegram image publication runs on pushes only after regression, source and image validation, and native bootstrap checks pass. The normal Telegram deploy route verifies an image digest with compile, import, and startup evidence; the local route builds and preflights the Docker image.
 
 ### Optional Telegram lifecycle and route access
+
+For a new draft, forward audio to the bot. The bot replies to that audio with its transcript. Save becomes available once every audio transcript is shown. Transcripts are stored in the draft. If processing fails, follow the prompt's **Retry transcription** instructions. If the bot asks you to resend audio, use **Resend audio** or reply with the same audio as instructed.
 
 Telegram is enabled only when both `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS` are nonblank. The allowed IDs are comma-separated positive decimal Telegram user IDs. A partial or blank pair fails preflight before Cloud or Docker mutations. `TLDV_API_KEY` independently enables TL;DV. `TZ` must be an IANA timezone and defaults to UTC. The Telegram webhook secret is generated and reused in Firestore; it is not an environment setting.
 
